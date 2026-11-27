@@ -1,0 +1,6 @@
+{
+  "name": "Vanguardia Estelar",
+  "description": "Juego arcade de naves espaciales para PC y móvil con flota desbloqueable, cambio táctico de nave en combate y sistema de logros.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
