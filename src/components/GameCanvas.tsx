@@ -1,16 +1,21 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
+  ChevronLeft,
+  ChevronRight,
   Pause,
   Play,
   RefreshCw,
+  Shield,
+  Sparkles,
   Volume2,
   VolumeX,
   Zap,
   Flame,
-  Sparkles,
 } from 'lucide-react';
 import { SHIP_MAP } from '../data/ships';
+import { createNextMission, pickRandomPerks } from '../data/upgrades';
 import {
+  drawDrones,
   drawEnemy,
   drawFloatingTexts,
   drawOmegaShip,
@@ -18,23 +23,29 @@ import {
   drawPowerUp,
   drawProjectiles,
   drawShip,
+  drawShockwaves,
   Star,
 } from '../engine/renderer';
 import {
   ControlScheme,
-  Difficulty,
   Enemy,
   EnemyType,
   FloatingText,
   GameState,
+  InRunMission,
   Particle,
   PowerUp,
   PowerUpType,
   Projectile,
+  RunPerkDef,
+  RunPerkId,
   ShipId,
   ShipSpec,
+  Shockwave,
+  UpgradeLevels,
 } from '../types/game';
 import { soundEngine } from '../utils/sound';
+import { SettingsSwitches } from './SettingsSwitches';
 import { ShipPreviewCanvas } from './ShipPreviewCanvas';
 
 export interface LiveRunStats {
@@ -52,11 +63,18 @@ export interface LiveRunStats {
 interface GameCanvasProps {
   gameState: GameState;
   initialShipId: ShipId;
-  difficulty: Difficulty;
+  upgrades: UpgradeLevels;
+  unlockedPerks: RunPerkId[];
   autoFire: boolean;
   muted: boolean;
+  musicMuted: boolean;
+  vibrationEnabled: boolean;
   controlScheme: ControlScheme;
+  showTutorial: boolean;
+  onCompleteTutorial: () => void;
   onToggleMute: () => void;
+  onToggleMusicMute: () => void;
+  onToggleVibration: () => void;
   onToggleAutoFire: () => void;
   onToggleControlScheme: () => void;
   onPauseToggle: () => void;
@@ -82,6 +100,8 @@ interface HudSnapshot {
   score: number;
   wave: number;
   combo: number;
+  comboTimerRatio: number;
+  frenzyActive: boolean;
   creditsEarned: number;
   weaponLevel: number;
   specialReadyIn: number;
@@ -94,59 +114,68 @@ interface HudSnapshot {
   bossHp: number;
   bossMaxHp: number;
   waveBanner: string | null;
+  threatLevel: number;
+  mission: InRunMission;
+  perkDraftRemaining: number;
+  perkDraftDuration: number;
+  activeTacticName: string | null;
 }
 
 const TRANSFORM_DURATION = 7.0;
+const COMBO_DURATION = 3.2;
+const TACTIC_DRAFT_DURATION = 6.0;
 
-const DIFFICULTY_CFG: Record<
-  Difficulty,
-  {
-    label: string;
-    hpMult: number;
-    speedMult: number;
-    fireRateMult: number;
-    bulletSpeedMult: number;
-    scoreMult: number;
-    creditMult: number;
+function getWaveThemeLabel(wave: number): string {
+  if (wave % 5 === 0) return 'Jefe de Sector';
+  const themes = [
+    'Escuadrón Vanguardia',
+    'Lluvia de Asteroides',
+    'Flota de Asalto',
+    'Caza de Élite',
+  ];
+  return themes[(wave - 1) % themes.length];
+}
+
+function getThreatProfile(elapsedTime: number, wave: number) {
+  // Smooth automatic progression over elapsed time & waves; challenging without Nightmare spikes
+  const timeComponent = Math.min(0.75, elapsedTime / 200) * 0.65;
+  const waveComponent = Math.min(0.32, Math.max(0, wave - 1) * 0.036);
+  const threatLevel = Number((1.0 + timeComponent + waveComponent).toFixed(2));
+  const delta = threatLevel - 1.0;
+
+  return {
+    threatLevel,
+    hpMult: 0.94 + delta * 0.72,
+    speedMult: 1.0 + Math.min(0.32, delta * 0.38),
+    fireRateMult: 1.0 + Math.min(0.42, delta * 0.48),
+    bulletSpeedMult: 1.0 + Math.min(0.28, delta * 0.34),
+    scoreMult: 1.0 + delta * 0.65,
+    creditMult: 1.0 + delta * 0.55,
+  };
+}
+
+function isEnemyTargetable(en: Enemy): boolean {
+  if (en.type === 'boss') {
+    return en.y >= 88;
   }
-> = {
-  standard: {
-    label: 'Estándar',
-    hpMult: 0.95,
-    speedMult: 1.0,
-    fireRateMult: 1.0,
-    bulletSpeedMult: 1.0,
-    scoreMult: 1.0,
-    creditMult: 1.0,
-  },
-  hard: {
-    label: 'Difícil',
-    hpMult: 1.3,
-    speedMult: 1.24,
-    fireRateMult: 1.35,
-    bulletSpeedMult: 1.22,
-    scoreMult: 1.35,
-    creditMult: 1.3,
-  },
-  nightmare: {
-    label: 'Pesadilla',
-    hpMult: 1.7,
-    speedMult: 1.45,
-    fireRateMult: 1.7,
-    bulletSpeedMult: 1.42,
-    scoreMult: 1.75,
-    creditMult: 1.7,
-  },
-};
+  return en.y >= Math.max(16, en.height * 0.45);
+}
 
 export const GameCanvas: React.FC<GameCanvasProps> = ({
   gameState,
   initialShipId,
-  difficulty,
+  upgrades,
+  unlockedPerks,
   autoFire,
   muted,
+  musicMuted,
+  vibrationEnabled,
   controlScheme,
+  showTutorial,
+  onCompleteTutorial,
   onToggleMute,
+  onToggleMusicMute,
+  onToggleVibration,
   onToggleAutoFire,
   onToggleControlScheme,
   onPauseToggle,
@@ -158,7 +187,12 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
   const gameStateRef = useRef<GameState>(gameState);
   const autoFireRef = useRef<boolean>(autoFire);
   const controlSchemeRef = useRef<ControlScheme>(controlScheme);
-  const difficultyRef = useRef<Difficulty>(difficulty);
+  const showTutorialRef = useRef<boolean>(showTutorial);
+  const upgradesRef = useRef<UpgradeLevels>(upgrades);
+  const unlockedPerksRef = useRef<RunPerkId[]>(unlockedPerks);
+  const [tutorialStep, setTutorialStep] = useState<number>(0);
+  const [pendingPerks, setPendingPerks] = useState<RunPerkDef[] | null>(null);
+  const pendingPerksRef = useRef<RunPerkDef[] | null>(null);
 
   useEffect(() => {
     gameStateRef.current = gameState;
@@ -173,30 +207,68 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
   }, [controlScheme]);
 
   useEffect(() => {
-    difficultyRef.current = difficulty;
-  }, [difficulty]);
+    upgradesRef.current = upgrades;
+  }, [upgrades]);
+
+  useEffect(() => {
+    unlockedPerksRef.current = unlockedPerks;
+  }, [unlockedPerks]);
+
+  useEffect(() => {
+    showTutorialRef.current = showTutorial;
+    if (showTutorial) setTutorialStep(0);
+  }, [showTutorial]);
+
+  useEffect(() => {
+    if (gameState === 'PLAYING' && !showTutorial) {
+      const sim = simRef.current;
+      soundEngine.startMusic(
+        sim.bossActive ? 'boss' : sim.combo >= 8 ? 'frenzy' : 'normal'
+      );
+    } else {
+      soundEngine.stopMusic();
+    }
+  }, [gameState, showTutorial]);
+
+  useEffect(() => {
+    return () => {
+      soundEngine.stopMusic();
+    };
+  }, []);
 
   const initialSpec = SHIP_MAP[initialShipId];
+  const bonusHull = (upgrades.hull >= 2 ? 1 : 0) + (upgrades.hull >= 5 ? 1 : 0);
+  const startingMaxHp = initialSpec.maxHp + bonusHull;
+  const omegaDuration = TRANSFORM_DURATION * (1 + (upgrades.hull ?? 0) * 0.12);
+  const initialMission = createNextMission(0, 1);
+
   const [hud, setHud] = useState<HudSnapshot>({
-    hp: initialSpec.maxHp,
-    maxHp: initialSpec.maxHp,
-    shield: initialSpec.maxShield,
+    hp: startingMaxHp,
+    maxHp: startingMaxHp,
+    shield: 0,
     maxShield: initialSpec.maxShield,
     score: 0,
     wave: 1,
     combo: 1,
+    comboTimerRatio: 0,
+    frenzyActive: false,
     creditsEarned: 0,
     weaponLevel: 1,
     specialReadyIn: 0,
     specialMaxCooldown: initialSpec.specialCooldown,
     specialActiveRemaining: 0,
     transformRemaining: 0,
-    transformDuration: TRANSFORM_DURATION,
+    transformDuration: omegaDuration,
     activeShipId: initialShipId,
     bossName: null,
     bossHp: 0,
     bossMaxHp: 1,
-    waveBanner: 'Oleada 1',
+    waveBanner: 'Oleada 1 · Escuadrón Vanguardia',
+    threatLevel: 1.0,
+    mission: initialMission,
+    perkDraftRemaining: 0,
+    perkDraftDuration: TACTIC_DRAFT_DURATION,
+    activeTacticName: null,
   });
 
   // Mutable simulation state stored in ref for 60fps zero-re-render loop
@@ -211,9 +283,9 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
       vy: 0,
       tilt: 0,
       shipId: initialShipId as ShipId,
-      hp: initialSpec.maxHp,
-      maxHp: initialSpec.maxHp,
-      shield: initialSpec.maxShield,
+      hp: startingMaxHp,
+      maxHp: startingMaxHp,
+      shield: 0,
       maxShield: initialSpec.maxShield,
       shieldRegenTimer: 0,
       hitFlash: 0,
@@ -225,17 +297,35 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
       beamActiveTimer: 0,
       transformTimer: 0,
     },
+    perks: {
+      damageMult: 1,
+      fireRateMult: 1,
+      critChance: 0,
+      droneCount: 0,
+      cooldownMult: 1,
+      magnetMult: 1,
+      creditBonusMult: 1,
+      pierceBonus: 0,
+      vampiricStacks: 0,
+    },
+    vampiricKillCounter: 0,
+    perkDraftTimer: 0,
+    activeTacticName: null as string | null,
+    droneFireTimer: 0,
+    mission: initialMission,
+    missionIndex: 0,
     score: 0,
     wave: 1,
     waveKills: 0,
-    waveQuota: 11,
+    waveQuota: 15,
     waveSpawned: 0,
     bossActive: false,
+    bossEscortTimer: 5.5,
     waveClearDelay: 0,
     waveDamageTaken: false,
     waveBannerTimer: 2.0,
-    waveBannerText: 'Oleada 1',
-    spawnTimer: 0.45,
+    waveBannerText: 'Oleada 1 · Escuadrón Vanguardia',
+    spawnTimer: 0.35,
     kills: 0,
     killsSinceTransformDrop: 0,
     creditsEarned: 0,
@@ -253,6 +343,7 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
     projectiles: [] as Projectile[],
     powerUps: [] as PowerUp[],
     particles: [] as Particle[],
+    shockwaves: [] as Shockwave[],
     floatingTexts: [] as FloatingText[],
     keys: new Set<string>(),
     pointer: {
@@ -289,6 +380,21 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
     []
   );
 
+  const spawnShockwave = useCallback(
+    (x: number, y: number, maxRadius: number, color: string, life = 0.34) => {
+      simRef.current.shockwaves.push({
+        x,
+        y,
+        radius: 6,
+        maxRadius,
+        color,
+        life,
+        maxLife: life,
+      });
+    },
+    []
+  );
+
   const addFloatingText = useCallback((x: number, y: number, text: string, color: string) => {
     simRef.current.floatingTexts.push({
       x,
@@ -301,16 +407,68 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
     });
   }, []);
 
+  const handleSelectPerk = useCallback(
+    (perk: RunPerkDef) => {
+      const sim = simRef.current;
+      const p = sim.player;
+      soundEngine.playPowerUp();
+      soundEngine.vibrate(18);
+
+      if (perk.id === 'damage_up') {
+        sim.perks.damageMult *= 1.2;
+      } else if (perk.id === 'firerate_up') {
+        sim.perks.fireRateMult *= 0.85;
+      } else if (perk.id === 'orbital_drones') {
+        sim.perks.droneCount = Math.min(2, sim.perks.droneCount + 1);
+      } else if (perk.id === 'crit_matrix') {
+        sim.perks.critChance = Math.min(0.72, sim.perks.critChance + 0.18);
+      } else if (perk.id === 'hull_boost') {
+        p.maxHp += 1;
+        p.hp = Math.min(p.maxHp, p.hp + 2);
+      } else if (perk.id === 'shield_cell') {
+        p.shield = Math.min(p.maxShield, p.shield + 1);
+        p.shieldRegenTimer = 9.5;
+      } else if (perk.id === 'cooldown_cut') {
+        sim.perks.cooldownMult *= 0.8;
+        p.specialCooldownTimer *= 0.8;
+      } else if (perk.id === 'magnet_boost') {
+        sim.perks.magnetMult *= 2.0;
+        sim.perks.creditBonusMult += 0.25;
+      } else if (perk.id === 'pierce_rounds') {
+        sim.perks.pierceBonus += 1;
+      } else if (perk.id === 'vampiric_hull') {
+        sim.perks.vampiricStacks += 1;
+      } else if (perk.id === 'omega_charge') {
+        const dur = 5.0 * (1 + (upgradesRef.current.hull ?? 0) * 0.12);
+        p.transformTimer = Math.max(p.transformTimer, dur);
+        sim.transformsUsed += 1;
+        spawnShockwave(p.x, p.y, 140, '#FACC15', 0.38);
+      }
+
+      sim.activeTacticName = perk.title;
+      sim.perkDraftTimer = 0;
+      sim.waveClearDelay = Math.min(sim.waveClearDelay, 0.85);
+      addFloatingText(p.x, p.y - 36, `+ ${perk.title}`, '#FDE047');
+      pendingPerksRef.current = null;
+      setPendingPerks(null);
+    },
+    [addFloatingText, spawnShockwave]
+  );
+
   const activateSpecial = useCallback(() => {
     const sim = simRef.current;
-    if (gameStateRef.current !== 'PLAYING' || sim.ended) return;
+    if (gameStateRef.current !== 'PLAYING' || showTutorialRef.current || sim.ended) {
+      return;
+    }
     const p = sim.player;
     if (p.specialCooldownTimer > 0) return;
 
     const spec: ShipSpec = SHIP_MAP[p.shipId];
-    p.specialCooldownTimer = spec.specialCooldown;
+    p.specialCooldownTimer = spec.specialCooldown * sim.perks.cooldownMult;
     soundEngine.playSpecial();
+    soundEngine.vibrate(25);
     sim.screenShake = Math.max(sim.screenShake, 7);
+    spawnShockwave(p.x, p.y, 180, spec.primaryColor, 0.38);
     addFloatingText(p.x, p.y - 40, spec.specialName, spec.primaryColor);
 
     if (p.shipId === 'falcon') {
@@ -343,6 +501,7 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
         return true;
       });
       for (const en of sim.enemies) {
+        if (!isEnemyTargetable(en)) continue;
         en.hp -= 45;
         en.hitFlash = 0.18;
       }
@@ -363,6 +522,7 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
       p.shield = Math.min(p.maxShield, p.shield + 2);
       sim.projectiles = sim.projectiles.filter((pr) => pr.isPlayer);
       for (const en of sim.enemies) {
+        if (!isEnemyTargetable(en)) continue;
         en.hp -= 60;
         en.hitFlash = 0.2;
       }
@@ -434,7 +594,16 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
         return;
       }
 
-      if (gameStateRef.current !== 'PLAYING') return;
+      if (gameStateRef.current !== 'PLAYING' || showTutorialRef.current) {
+        return;
+      }
+
+      if (pendingPerksRef.current && (key === '1' || key === '2' || key === '3')) {
+        const idx = Number(key) - 1;
+        const chosen = pendingPerksRef.current[idx];
+        if (chosen) handleSelectPerk(chosen);
+        return;
+      }
 
       if (key === 'shift' || key === 'e' || key === 'x') {
         activateSpecial();
@@ -453,7 +622,7 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
       window.removeEventListener('keydown', onKeyDown);
       window.removeEventListener('keyup', onKeyUp);
     };
-  }, [activateSpecial, onPauseToggle, onToggleAutoFire]);
+  }, [activateSpecial, handleSelectPerk, onPauseToggle, onToggleAutoFire]);
 
   // Main 60fps simulation & render loop
   useEffect(() => {
@@ -466,30 +635,38 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
     let lastTime = performance.now();
     let hudSyncAcc = 0;
 
-    const spawnEnemy = (type: EnemyType, xPos?: number) => {
+    const spawnEnemy = (
+      type: EnemyType,
+      xPos?: number,
+      opts?: { yOffset?: number; vxOverride?: number; isElite?: boolean }
+    ) => {
       const sim = simRef.current;
       const w = sim.width;
-      const dCfg = DIFFICULTY_CFG[difficultyRef.current];
-      const waveScale = (1 + (sim.wave - 1) * 0.22) * dCfg.hpMult;
+      const dCfg = getThreatProfile(sim.time, sim.wave);
+      const isElite = Boolean(opts?.isElite);
+      const eliteHpMult = isElite ? 2.15 : 1;
+      const eliteScoreMult = isElite ? 2.5 : 1;
+      const eliteCreditMult = isElite ? 3 : 1;
+      const waveScale = (1 + (sim.wave - 1) * 0.22) * dCfg.hpMult * eliteHpMult;
 
       if (type === 'boss') {
-        const hp = Math.round(640 * (1 + Math.floor(sim.wave / 5 - 1) * 0.65) * dCfg.hpMult);
+        const hp = Math.round(720 * (1 + Math.floor(sim.wave / 5 - 1) * 0.65) * dCfg.hpMult);
         sim.enemies.push({
           id: sim.nextId++,
           type: 'boss',
           x: w / 2,
           y: -70,
-          vx: 135 * dCfg.speedMult,
-          vy: 62,
+          vx: 145 * dCfg.speedMult,
+          vy: 96,
           width: 124,
           height: 82,
           hp,
           maxHp: hp,
-          shootTimer: 0.9,
+          shootTimer: 0.85,
           phaseTimer: 0,
           hitFlash: 0,
-          scoreValue: Math.round((1500 + sim.wave * 200) * dCfg.scoreMult),
-          creditValue: Math.round((95 + sim.wave * 15) * dCfg.creditMult),
+          scoreValue: Math.round((1600 + sim.wave * 220) * dCfg.scoreMult),
+          creditValue: Math.round((100 + sim.wave * 15) * dCfg.creditMult),
           bossPattern: 0,
         });
         soundEngine.playBossWarning();
@@ -498,77 +675,81 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
 
       const margin = 38;
       const x = xPos ?? margin + Math.random() * Math.max(40, w - margin * 2);
+      const yOff = opts?.yOffset ?? 0;
 
       if (type === 'scout') {
-        const hp = Math.round(20 * waveScale);
+        const hp = Math.round(22 * waveScale);
         sim.enemies.push({
           id: sim.nextId++,
           type,
           x,
-          y: -26,
-          vx: (Math.random() - 0.5) * 85 * dCfg.speedMult,
-          vy: (165 + Math.random() * 55) * dCfg.speedMult,
+          y: -26 + yOff,
+          vx: opts?.vxOverride ?? (Math.random() - 0.5) * 95 * dCfg.speedMult,
+          vy: (185 + Math.random() * 55) * dCfg.speedMult,
           width: 30,
           height: 30,
           hp,
           maxHp: hp,
-          shootTimer: (0.9 + Math.random() * 1.1) / dCfg.fireRateMult,
+          shootTimer: ((0.75 + Math.random() * 0.9) / dCfg.fireRateMult) * (isElite ? 0.72 : 1),
           phaseTimer: Math.random() * 6,
           hitFlash: 0,
-          scoreValue: Math.round(90 * dCfg.scoreMult),
-          creditValue: Math.round(6 * dCfg.creditMult),
+          scoreValue: Math.round(95 * dCfg.scoreMult * eliteScoreMult),
+          creditValue: Math.round(6 * dCfg.creditMult * eliteCreditMult),
+          isElite,
         });
       } else if (type === 'interceptor') {
-        const hp = Math.round(30 * waveScale);
+        const hp = Math.round(32 * waveScale);
         sim.enemies.push({
           id: sim.nextId++,
           type,
           x,
-          y: -30,
-          vx: 0,
-          vy: (190 + Math.random() * 45) * dCfg.speedMult,
+          y: -30 + yOff,
+          vx: opts?.vxOverride ?? 0,
+          vy: (205 + Math.random() * 45) * dCfg.speedMult,
           width: 34,
           height: 34,
           hp,
           maxHp: hp,
-          shootTimer: (0.85 + Math.random() * 0.8) / dCfg.fireRateMult,
+          shootTimer: ((0.72 + Math.random() * 0.7) / dCfg.fireRateMult) * (isElite ? 0.72 : 1),
           phaseTimer: Math.random() * 6,
           hitFlash: 0,
-          scoreValue: Math.round(125 * dCfg.scoreMult),
-          creditValue: Math.round(8 * dCfg.creditMult),
+          scoreValue: Math.round(135 * dCfg.scoreMult * eliteScoreMult),
+          creditValue: Math.round(9 * dCfg.creditMult * eliteCreditMult),
+          isElite,
         });
       } else if (type === 'striker') {
         // Kamikaze dasher with laser sight telegraph
-        const hp = Math.round(34 * waveScale);
+        const hp = Math.round(36 * waveScale);
         sim.enemies.push({
           id: sim.nextId++,
           type,
           x,
-          y: -32,
+          y: -32 + yOff,
           vx: 0,
-          vy: 145 * dCfg.speedMult,
+          vy: 160 * dCfg.speedMult,
           width: 34,
           height: 38,
           hp,
           maxHp: hp,
           shootTimer: 99,
           phaseTimer: 0,
-          aimTimer: 0.75,
+          aimTimer: 0.68,
           aimLocked: false,
           hitFlash: 0,
-          scoreValue: Math.round(160 * dCfg.scoreMult),
-          creditValue: Math.round(10 * dCfg.creditMult),
+          scoreValue: Math.round(170 * dCfg.scoreMult * eliteScoreMult),
+          creditValue: Math.round(11 * dCfg.creditMult * eliteCreditMult),
+          isElite,
         });
       } else if (type === 'asteroid') {
-        const hp = Math.round(70 * waveScale);
+        const hp = Math.round(68 * waveScale);
         const sz = 40 + Math.random() * 16;
         sim.enemies.push({
           id: sim.nextId++,
           type,
           x,
-          y: -44,
-          vx: (Math.random() - 0.5) * 95 * dCfg.speedMult,
-          vy: (115 + Math.random() * 45) * dCfg.speedMult,
+          y: -44 + yOff,
+          vx: opts?.vxOverride ?? (Math.random() - 0.5) * 110 * dCfg.speedMult,
+          vy: (130 + Math.random() * 50) * dCfg.speedMult,
           width: sz,
           height: sz,
           hp,
@@ -576,50 +757,94 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
           shootTimer: 999,
           phaseTimer: 0,
           angle: Math.random() * Math.PI * 2,
-          spin: (Math.random() - 0.5) * 3.5,
+          spin: (Math.random() - 0.5) * 4.0,
           hitFlash: 0,
-          scoreValue: Math.round(100 * dCfg.scoreMult),
+          scoreValue: Math.round(105 * dCfg.scoreMult),
           creditValue: Math.round(8 * dCfg.creditMult),
         });
       } else if (type === 'sentinel') {
-        const hp = Math.round(60 * waveScale);
+        const hp = Math.round(64 * waveScale);
         sim.enemies.push({
           id: sim.nextId++,
           type,
           x,
-          y: -36,
-          vx: (Math.random() > 0.5 ? 1 : -1) * 75 * dCfg.speedMult,
-          vy: 96 * dCfg.speedMult,
+          y: -36 + yOff,
+          vx: opts?.vxOverride ?? (Math.random() > 0.5 ? 1 : -1) * 90 * dCfg.speedMult,
+          vy: 108 * dCfg.speedMult,
           width: 40,
           height: 38,
           hp,
           maxHp: hp,
-          shootTimer: (1.0 + Math.random() * 0.6) / dCfg.fireRateMult,
+          shootTimer: ((0.88 + Math.random() * 0.5) / dCfg.fireRateMult) * (isElite ? 0.7 : 1),
           phaseTimer: 0,
           hitFlash: 0,
-          scoreValue: Math.round(180 * dCfg.scoreMult),
-          creditValue: Math.round(12 * dCfg.creditMult),
+          scoreValue: Math.round(190 * dCfg.scoreMult * eliteScoreMult),
+          creditValue: Math.round(13 * dCfg.creditMult * eliteCreditMult),
+          isElite,
         });
       } else if (type === 'bomber') {
-        const hp = Math.round(98 * waveScale);
+        const hp = Math.round(104 * waveScale);
         sim.enemies.push({
           id: sim.nextId++,
           type,
           x,
-          y: -40,
-          vx: 0,
-          vy: 74 * dCfg.speedMult,
+          y: -40 + yOff,
+          vx: opts?.vxOverride ?? 0,
+          vy: 82 * dCfg.speedMult,
           width: 54,
           height: 40,
           hp,
           maxHp: hp,
-          shootTimer: 1.15 / dCfg.fireRateMult,
+          shootTimer: (1.0 / dCfg.fireRateMult) * (isElite ? 0.7 : 1),
           phaseTimer: 0,
           hitFlash: 0,
-          scoreValue: Math.round(260 * dCfg.scoreMult),
-          creditValue: Math.round(18 * dCfg.creditMult),
+          scoreValue: Math.round(280 * dCfg.scoreMult * eliteScoreMult),
+          creditValue: Math.round(20 * dCfg.creditMult * eliteCreditMult),
+          isElite,
         });
       }
+    };
+
+    const spawnFormation = (wave: number): number => {
+      const sim = simRef.current;
+      const w = sim.width;
+      const center = Math.max(90, Math.min(w - 90, 90 + Math.random() * Math.max(40, w - 180)));
+      const themeIndex = (wave - 1) % 4;
+      const roll = Math.random();
+
+      if (themeIndex === 1 && roll < 0.6) {
+        // Asteroid storm cluster
+        spawnEnemy('asteroid', Math.max(48, center - 54), { yOffset: 0, vxOverride: -25 });
+        spawnEnemy('asteroid', center, { yOffset: -36, vxOverride: 15 });
+        spawnEnemy('asteroid', Math.min(w - 48, center + 54), { yOffset: -18, vxOverride: 30 });
+        return 3;
+      }
+
+      if (wave >= 2 && (themeIndex === 3 || roll > 0.74)) {
+        // Elite Commander + 2 wingmen
+        const eliteType: EnemyType = wave >= 4 ? 'bomber' : wave >= 3 ? 'sentinel' : 'interceptor';
+        spawnEnemy(eliteType, center, { isElite: true });
+        spawnEnemy('scout', Math.max(38, center - 52), { yOffset: -26, vxOverride: 0 });
+        spawnEnemy('scout', Math.min(w - 38, center + 52), { yOffset: -26, vxOverride: 0 });
+        soundEngine.playEliteAlert();
+        addFloatingText(center, 58, '¡Objetivo Élite!', '#FDE047');
+        return 3;
+      }
+
+      if (roll < 0.52) {
+        // V-Wedge squadron
+        const leadType: EnemyType = wave >= 2 && Math.random() > 0.45 ? 'interceptor' : 'scout';
+        spawnEnemy(leadType, center, { yOffset: 0, vxOverride: 0 });
+        spawnEnemy('scout', Math.max(38, center - 48), { yOffset: -32, vxOverride: 0 });
+        spawnEnemy('scout', Math.min(w - 38, center + 48), { yOffset: -32, vxOverride: 0 });
+        return 3;
+      }
+
+      // Flanking Pincers from left and right
+      const flankType: EnemyType = wave >= 2 && Math.random() > 0.4 ? 'striker' : 'interceptor';
+      spawnEnemy(flankType, Math.max(42, w * 0.2), { yOffset: 0 });
+      spawnEnemy(flankType, Math.min(w - 42, w * 0.8), { yOffset: -16 });
+      return 2;
     };
 
     const spawnPlayerProjectiles = () => {
@@ -627,7 +852,12 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
       const p = sim.player;
       const spec = SHIP_MAP[p.shipId];
       const lvl = p.weaponLevel;
-      const dmg = spec.bulletDamage * (1 + (lvl - 1) * 0.18);
+      const weaponUpgradeMult = 1 + (upgradesRef.current.weapon ?? 0) * 0.09;
+      const baseDmg =
+        spec.bulletDamage *
+        (1 + (lvl - 1) * 0.18) *
+        weaponUpgradeMult *
+        sim.perks.damageMult;
       const color = spec.primaryColor;
 
       const pushShot = (
@@ -638,6 +868,8 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
         radius = 3.5,
         extra?: Partial<Projectile>
       ) => {
+        const isCrit = Math.random() < sim.perks.critChance;
+        const pierceTotal = (extra?.pierce ?? 1) + sim.perks.pierceBonus;
         sim.projectiles.push({
           id: sim.nextId++,
           x: p.x + ox,
@@ -645,16 +877,18 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
           vx,
           vy,
           radius,
-          damage: dmg,
+          damage: baseDmg * (isCrit ? 2 : 1),
           isPlayer: true,
           color,
+          isCrit,
           ...extra,
+          pierce: pierceTotal > 1 ? pierceTotal : extra?.pierce,
         });
       };
 
       // Valkiria Omega Special Transformation Weaponry
       if (p.transformTimer > 0) {
-        const omegaDmg = 24;
+        const omegaDmg = 24 * weaponUpgradeMult * sim.perks.damageMult;
         const pushOmega = (
           ox: number,
           oy: number,
@@ -663,6 +897,8 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
           radius = 4.6,
           extra?: Partial<Projectile>
         ) => {
+          const isCrit = Math.random() < sim.perks.critChance;
+          const pierceTotal = (extra?.pierce ?? 1) + sim.perks.pierceBonus;
           sim.projectiles.push({
             id: sim.nextId++,
             x: p.x + ox,
@@ -670,10 +906,12 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
             vx,
             vy,
             radius,
-            damage: omegaDmg,
+            damage: omegaDmg * (isCrit ? 2 : 1),
             isPlayer: true,
             color: '#FACC15',
+            isCrit,
             ...extra,
+            pierce: pierceTotal > 1 ? pierceTotal : extra?.pierce,
           });
         };
         pushOmega(0, -28, 0, -780, 5.5);
@@ -759,12 +997,17 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
       if (p.invulnTimer > 0 || p.transformTimer > 0 || sim.ended) return;
 
       sim.waveDamageTaken = true;
+      if (sim.mission.kind === 'no_hit_kills') {
+        sim.mission.progress = 0;
+      }
       p.hitFlash = 0.22;
       p.invulnTimer = 1.25;
       p.shieldRegenTimer = 6.0;
       sim.combo = 1;
       sim.screenShake = Math.max(sim.screenShake, 10);
       soundEngine.playHit();
+      soundEngine.vibrate([40, 25, 50]);
+      spawnShockwave(p.x, p.y, 95, p.shield > 0 ? '#38BDF8' : '#F43F5E', 0.32);
 
       if (p.shield > 0) {
         p.shield -= 1;
@@ -780,8 +1023,11 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
       if (p.hp <= 0) {
         p.hp = 0;
         sim.ended = true;
+        soundEngine.stopMusic();
         soundEngine.playExplosion(true);
+        soundEngine.vibrate([80, 40, 120]);
         spawnExplosion(p.x, p.y, '#F59E0B', 48, 280);
+        spawnShockwave(p.x, p.y, 190, '#F59E0B', 0.45);
         onGameOver({
           score: sim.score,
           wave: sim.wave,
@@ -815,15 +1061,17 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
         return;
       }
 
-      if (!guaranteed && Math.random() > 0.16) return;
+      const needsShield = sim.player.shield === 0;
+      const dropChance = needsShield ? 0.21 : 0.16;
+      if (!guaranteed && Math.random() > dropChance) return;
       const roll = Math.random();
       let type: PowerUpType = 'credits';
-      if (roll < 0.12 && sim.player.transformTimer <= 0) {
+      if (roll < 0.11 && sim.player.transformTimer <= 0) {
         type = 'transform';
         sim.killsSinceTransformDrop = 0;
-      } else if (roll < 0.34) type = 'weapon';
-      else if (roll < 0.58) type = 'shield';
-      else if (roll < 0.76) type = 'repair';
+      } else if (roll < (needsShield ? 0.3 : 0.34)) type = 'weapon';
+      else if (roll < (needsShield ? 0.65 : 0.58)) type = 'shield';
+      else if (roll < 0.8) type = 'repair';
       else type = 'credits';
 
       sim.powerUps.push({
@@ -848,9 +1096,10 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
       if (sim.screenShake > 0) sim.screenShake = Math.max(0, sim.screenShake - dt * 28);
       if (sim.waveBannerTimer > 0) sim.waveBannerTimer = Math.max(0, sim.waveBannerTimer - dt);
 
-      // Parallax stars
+      // Parallax stars (accelerate during Frenzy or Valkiria Omega)
+      const warpMult = p.transformTimer > 0 ? 1.85 : sim.combo >= 8 ? 1.5 : 1.0;
       for (const s of sim.stars) {
-        s.y += s.speed * dt;
+        s.y += s.speed * warpMult * dt;
         if (s.y > h + 4) {
           s.y = -4;
           s.x = Math.random() * w;
@@ -875,8 +1124,8 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
         }
       }
 
-      // Shield passive regen (longer cooldown for tighter survival)
-      if (p.shield < p.maxShield) {
+      // Shield passive recharge only applies once a shield has been acquired via item
+      if (p.shield > 0 && p.shield < p.maxShield) {
         p.shieldRegenTimer -= dt;
         if (p.shieldRegenTimer <= 0) {
           p.shield += 1;
@@ -919,7 +1168,10 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
         }
       }
 
-      const activeSpeed = p.transformTimer > 0 ? Math.max(460, spec.moveSpeed * 1.2) : spec.moveSpeed;
+      const engineMoveMult = 1 + (upgradesRef.current.engine ?? 0) * 0.06;
+      const baseActiveSpeed =
+        p.transformTimer > 0 ? Math.max(460, spec.moveSpeed * 1.2) : spec.moveSpeed;
+      const activeSpeed = baseActiveSpeed * engineMoveMult;
       p.x += moveX * activeSpeed * dt;
       p.y += moveY * activeSpeed * dt;
       p.tilt = moveX;
@@ -937,22 +1189,59 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
 
       const isOverdrive =
         p.specialActiveTimer > 0 && (p.shipId === 'falcon' || p.shipId === 'sovereign');
-      const interval =
-        p.transformTimer > 0
-          ? 0.11
+      const frenzyMult = sim.combo >= 12 ? 0.78 : sim.combo >= 6 ? 0.88 : 1.0;
+      const engineFireMult = Math.max(0.65, 1 - (upgradesRef.current.engine ?? 0) * 0.04);
+      const baseInterval =
+        (p.transformTimer > 0
+          ? 0.1
           : isOverdrive
           ? spec.fireInterval * 0.42
-          : spec.fireInterval;
+          : spec.fireInterval * frenzyMult) *
+        engineFireMult *
+        sim.perks.fireRateMult;
 
       p.fireTimer -= dt;
       if (wantsFire && p.fireTimer <= 0) {
-        p.fireTimer = interval;
+        p.fireTimer = baseInterval;
         spawnPlayerProjectiles();
       }
 
-      // Phoenix Solar Beam continuous damage
+      // Orbital Escort Drones auto-fire
+      if (sim.perks.droneCount > 0) {
+        sim.droneFireTimer -= dt;
+        if (sim.droneFireTimer <= 0) {
+          sim.droneFireTimer = 0.62;
+          const weaponUpgradeMult = 1 + (upgradesRef.current.weapon ?? 0) * 0.09;
+          const droneDmg = 14 * weaponUpgradeMult * sim.perks.damageMult;
+          for (let i = 0; i < sim.perks.droneCount; i++) {
+            const ang = sim.time * 3.4 + (i * Math.PI * 2) / sim.perks.droneCount;
+            const dx = p.x + Math.cos(ang) * 42;
+            const dy = p.y + Math.sin(ang) * 18 - 4;
+            sim.projectiles.push({
+              id: sim.nextId++,
+              x: dx,
+              y: dy - 6,
+              vx: 0,
+              vy: -640,
+              radius: 3.4,
+              damage: droneDmg,
+              isPlayer: true,
+              color: '#38BDF8',
+              homing: true,
+            });
+          }
+        }
+      }
+
+      // Sync dynamic synthwave music intensity
+      soundEngine.setMusicIntensity(
+        sim.bossActive ? 'boss' : sim.combo >= 8 ? 'frenzy' : 'normal'
+      );
+
+      // Phoenix Solar Beam continuous damage (only hits enemies visibly in arena)
       if (p.beamActiveTimer > 0) {
         for (const en of sim.enemies) {
+          if (!isEnemyTargetable(en)) continue;
           if (Math.abs(en.x - p.x) < en.width / 2 + 24 && en.y < p.y) {
             en.hp -= 190 * dt;
             en.hitFlash = 0.06;
@@ -960,8 +1249,8 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
         }
       }
 
-      // Wave director & spawning
-      const dCfg = DIFFICULTY_CFG[difficultyRef.current];
+      // Wave director & automatic time-based threat scaling
+      const dCfg = getThreatProfile(sim.time, sim.wave);
       if (sim.waveClearDelay > 0) {
         sim.waveClearDelay -= dt;
         if (sim.waveClearDelay <= 0) {
@@ -969,12 +1258,15 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
           sim.waveKills = 0;
           sim.waveSpawned = 0;
           sim.waveDamageTaken = false;
-          sim.waveQuota = 10 + sim.wave * 4;
+          sim.waveQuota = 14 + sim.wave * 5;
           sim.bossActive = sim.wave % 5 === 0;
+          sim.bossEscortTimer = 5.0;
+          const nextThreat = getThreatProfile(sim.time, sim.wave).threatLevel;
+          const themeLabel = getWaveThemeLabel(sim.wave);
           sim.waveBannerText = sim.bossActive
-            ? `Oleada ${sim.wave} · Jefe de Sector`
-            : `Oleada ${sim.wave}`;
-          sim.waveBannerTimer = 2.2;
+            ? `Oleada ${sim.wave} · ${themeLabel}`
+            : `Oleada ${sim.wave} · ${themeLabel} · x${nextThreat.toFixed(1)}`;
+          sim.waveBannerTimer = 2.3;
 
           if (sim.bossActive) {
             spawnEnemy('boss');
@@ -982,24 +1274,34 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
         }
       } else if (!sim.bossActive) {
         sim.spawnTimer -= dt;
-        const maxOnScreen = Math.min(18, 7 + Math.floor(sim.wave * 1.35));
+        const maxOnScreen = Math.min(24, 10 + Math.floor(sim.wave * 1.5));
         if (
           sim.spawnTimer <= 0 &&
           sim.waveSpawned < sim.waveQuota &&
           sim.enemies.length < maxOnScreen
         ) {
-          const baseInterval = Math.max(0.24, (0.92 - sim.wave * 0.055) / dCfg.speedMult);
-          sim.spawnTimer = baseInterval;
-          sim.waveSpawned += 1;
+          const baseIntervalSpawn = Math.max(0.24, (0.68 - sim.wave * 0.04) / dCfg.speedMult);
+          const remainingQuota = sim.waveQuota - sim.waveSpawned;
 
-          const r = Math.random();
-          let type: EnemyType = 'scout';
-          if (sim.wave >= 4 && r > 0.82) type = 'bomber';
-          else if (sim.wave >= 3 && r > 0.64) type = 'sentinel';
-          else if (sim.wave >= 2 && r > 0.46) type = 'striker';
-          else if (r > 0.24) type = 'interceptor';
-          else if (r < 0.14) type = 'asteroid';
-          spawnEnemy(type);
+          if (remainingQuota >= 3 && Math.random() < 0.42) {
+            const count = spawnFormation(sim.wave);
+            sim.waveSpawned += count;
+            sim.spawnTimer = baseIntervalSpawn * 1.55;
+          } else {
+            sim.spawnTimer = baseIntervalSpawn;
+            sim.waveSpawned += 1;
+
+            const themeIndex = (sim.wave - 1) % 4;
+            const r = Math.random();
+            let type: EnemyType = 'scout';
+            if (themeIndex === 1 && r < 0.36) type = 'asteroid';
+            else if (sim.wave >= 4 && r > 0.8) type = 'bomber';
+            else if (sim.wave >= 3 && r > 0.62) type = 'sentinel';
+            else if (sim.wave >= 2 && r > 0.42) type = 'striker';
+            else if (r > 0.22) type = 'interceptor';
+            else if (r < 0.14) type = 'asteroid';
+            spawnEnemy(type);
+          }
         }
       }
 
@@ -1008,10 +1310,11 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
       const nextProjectiles: Projectile[] = [];
       for (const proj of sim.projectiles) {
         if (proj.isPlayer && proj.homing && sim.enemies.length > 0) {
-          // Mild steering toward nearest enemy
+          // Mild steering toward nearest visible enemy
           let nearest: Enemy | null = null;
           let bestDist = Infinity;
           for (const en of sim.enemies) {
+            if (!isEnemyTargetable(en)) continue;
             const d = Math.hypot(en.x - proj.x, en.y - proj.y);
             if (d < bestDist) {
               bestDist = d;
@@ -1035,22 +1338,34 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
         proj.x += proj.vx * dt;
         proj.y += proj.vy * dt;
 
-        if (proj.x < -40 || proj.x > w + 40 || proj.y < -50 || proj.y > h + 50) {
+        // Player shots expire right at the visible top edge so off-screen enemies/bosses are never hit
+        if (proj.isPlayer) {
+          if (proj.x < -12 || proj.x > w + 12 || proj.y < 2 || proj.y > h + 20) {
+            continue;
+          }
+        } else if (proj.x < -40 || proj.x > w + 40 || proj.y < -40 || proj.y > h + 50) {
           continue;
         }
 
         let consumed = false;
         if (proj.isPlayer) {
           for (const en of sim.enemies) {
+            if (!isEnemyTargetable(en)) continue;
+            if (proj.hitIds && proj.hitIds.includes(en.id)) continue;
             if (
               Math.abs(proj.x - en.x) < en.width * 0.52 + proj.radius &&
               Math.abs(proj.y - en.y) < en.height * 0.52 + proj.radius
             ) {
               en.hp -= proj.damage;
               en.hitFlash = 0.08;
-              spawnExplosion(proj.x, proj.y, proj.color, 3, 70);
+              spawnExplosion(proj.x, proj.y, proj.isCrit ? '#FDE047' : proj.color, proj.isCrit ? 6 : 3, 85);
+              if (proj.isCrit && sim.floatingTexts.length < 18) {
+                addFloatingText(proj.x, proj.y - 8, '¡CRÍTICO!', '#FDE047');
+              }
               if (proj.pierce && proj.pierce > 1) {
                 proj.pierce -= 1;
+                if (!proj.hitIds) proj.hitIds = [en.id];
+                else proj.hitIds.push(en.id);
               } else {
                 consumed = true;
               }
@@ -1066,9 +1381,16 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
             proj.grazed = true;
             grazesThisFrame += 1;
             sim.grazes += 1;
-            sim.score += 25;
+            if (sim.mission.kind === 'grazes') {
+              sim.mission.progress += 1;
+            }
+            const grazePts = sim.combo >= 8 ? 50 : 25;
+            sim.score += grazePts;
+            if (sim.combo > 1) {
+              sim.comboTimer = Math.min(COMBO_DURATION, sim.comboTimer + 0.65);
+            }
             spawnExplosion(proj.x, proj.y, '#38BDF8', 3, 60);
-            addFloatingText(p.x, p.y - 30, 'Roce +25', '#7DD3FC');
+            addFloatingText(p.x, p.y - 30, `Roce +${grazePts}`, '#7DD3FC');
           }
         }
 
@@ -1080,19 +1402,48 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
       const remainingEnemies: Enemy[] = [];
       let killsThisFrame = 0;
       let bossesThisFrame = 0;
+      const creditUpgradeMult =
+        (1 + (upgradesRef.current.magnet ?? 0) * 0.12) * sim.perks.creditBonusMult;
 
       for (const en of sim.enemies) {
         if (en.hp <= 0) {
           killsThisFrame += 1;
           sim.kills += 1;
           sim.waveKills += 1;
+          if (sim.mission.kind === 'kills' || sim.mission.kind === 'no_hit_kills') {
+            sim.mission.progress += 1;
+          } else if (sim.mission.kind === 'elites' && en.isElite) {
+            sim.mission.progress += 1;
+          }
+
+          if (sim.perks.vampiricStacks > 0) {
+            sim.vampiricKillCounter += 1;
+            const threshold = Math.max(10, 25 - (sim.perks.vampiricStacks - 1) * 7);
+            if (sim.vampiricKillCounter >= threshold) {
+              sim.vampiricKillCounter = 0;
+              if (p.hp < p.maxHp) {
+                p.hp = Math.min(p.maxHp, p.hp + 1);
+                addFloatingText(p.x, p.y - 34, '+1 Casco (Nanobots)', '#10B981');
+                soundEngine.playPowerUp();
+              }
+            }
+          }
+
+          const prevCombo = sim.combo;
           sim.combo = Math.min(15, sim.combo + 1);
-          sim.comboTimer = 3.0;
+          sim.comboTimer = COMBO_DURATION;
           sim.maxCombo = Math.max(sim.maxCombo, sim.combo);
+
+          if (prevCombo < 8 && sim.combo >= 8) {
+            soundEngine.playFrenzy();
+            soundEngine.vibrate([18, 20, 28]);
+            spawnShockwave(p.x, p.y, 110, '#FACC15', 0.35);
+            addFloatingText(p.x, p.y - 44, '¡FRENESÍ x8!', '#FACC15');
+          }
 
           const gainedScore = Math.round(en.scoreValue * (1 + (sim.combo - 1) * 0.15));
           sim.score += gainedScore;
-          sim.creditsEarned += en.creditValue;
+          sim.creditsEarned += Math.round(en.creditValue * creditUpgradeMult);
 
           const isBoss = en.type === 'boss';
           if (isBoss) {
@@ -1101,19 +1452,27 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
             sim.bossActive = false;
             sim.waveKills = sim.waveQuota;
             sim.screenShake = 14;
+            soundEngine.vibrate([50, 30, 70]);
+            spawnShockwave(en.x, en.y, 175, '#F43F5E', 0.45);
             maybeDropPowerUp(en.x - 24, en.y, true);
             maybeDropPowerUp(en.x + 24, en.y, true);
           } else {
-            maybeDropPowerUp(en.x, en.y, false);
+            if (en.isElite) {
+              soundEngine.vibrate(18);
+              spawnShockwave(en.x, en.y, 82, '#FACC15', 0.32);
+            } else {
+              spawnShockwave(en.x, en.y, 44, '#F59E0B', 0.22);
+            }
+            maybeDropPowerUp(en.x, en.y, Boolean(en.isElite));
           }
 
-          soundEngine.playExplosion(isBoss);
+          soundEngine.playExplosion(isBoss || Boolean(en.isElite));
           spawnExplosion(
             en.x,
             en.y,
-            isBoss ? '#F43F5E' : en.type === 'asteroid' ? '#94A3B8' : '#F59E0B',
-            isBoss ? 48 : 14,
-            isBoss ? 260 : 150
+            isBoss ? '#F43F5E' : en.isElite ? '#FACC15' : en.type === 'asteroid' ? '#94A3B8' : '#F59E0B',
+            isBoss ? 48 : en.isElite ? 24 : 14,
+            isBoss ? 260 : 165
           );
           addFloatingText(en.x, en.y, `+${gainedScore}`, '#FDE68A');
           continue;
@@ -1124,7 +1483,7 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
 
         if (en.type === 'boss') {
           const enraged = en.hp < en.maxHp * 0.5;
-          const bossSpeedMult = enraged ? 1.38 : 1.0;
+          const bossSpeedMult = enraged ? 1.42 : 1.0;
 
           if (en.y < 118) {
             en.y += en.vy * dt;
@@ -1139,9 +1498,20 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
             }
           }
 
-          en.shootTimer -= dt;
-          if (en.shootTimer <= 0 && en.y >= 90) {
-            en.shootTimer = (enraged ? 0.62 : 0.85) / dCfg.fireRateMult;
+          if (enraged) {
+            sim.bossEscortTimer -= dt;
+            if (sim.bossEscortTimer <= 0 && sim.enemies.length < 4) {
+              sim.bossEscortTimer = 6.0;
+              spawnEnemy('scout', Math.max(40, en.x - 70));
+              spawnEnemy('striker', Math.min(w - 40, en.x + 70));
+            }
+          }
+
+          if (en.y >= 88) {
+            en.shootTimer -= dt;
+          }
+          if (en.shootTimer <= 0 && en.y >= 88) {
+            en.shootTimer = (enraged ? 0.65 : 0.88) / dCfg.fireRateMult;
             en.bossPattern = ((en.bossPattern ?? 0) + 1) % 4;
             const bSpd = dCfg.bulletSpeedMult;
 
@@ -1245,47 +1615,64 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
           en.x = Math.min(Math.max(24, en.x), w - 24);
 
           en.shootTimer -= dt;
-          const bSpd = dCfg.bulletSpeedMult;
+          const bSpd = dCfg.bulletSpeedMult * 1.12;
           if (en.shootTimer <= 0 && en.y > 40 && en.y < h * 0.72) {
             if (en.type === 'scout') {
-              en.shootTimer = (1.55 + Math.random() * 0.8) / dCfg.fireRateMult;
+              en.shootTimer = (1.35 + Math.random() * 0.75) / dCfg.fireRateMult;
               sim.projectiles.push({
                 id: sim.nextId++,
                 x: en.x,
                 y: en.y + 16,
-                vx: 0,
-                vy: (260 + sim.wave * 10) * bSpd,
+                vx: en.isElite ? (p.x - en.x) * 0.35 : 0,
+                vy: (275 + sim.wave * 11) * bSpd,
                 radius: 4.3,
                 damage: 1,
                 isPlayer: false,
                 color: '#F87171',
               });
             } else if (en.type === 'interceptor') {
-              en.shootTimer = (1.4 + Math.random() * 0.6) / dCfg.fireRateMult;
-              [-65, 65].forEach((vxOff) => {
-                sim.projectiles.push({
-                  id: sim.nextId++,
-                  x: en.x,
-                  y: en.y + 16,
-                  vx: vxOff,
-                  vy: (260 + sim.wave * 9) * bSpd,
-                  radius: 4.2,
-                  damage: 1,
-                  isPlayer: false,
-                  color: '#FB923C',
+              en.shootTimer = (1.2 + Math.random() * 0.55) / dCfg.fireRateMult;
+              if (sim.wave >= 2 || en.isElite) {
+                const ang = Math.atan2(p.y - en.y, p.x - en.x);
+                [-0.18, 0.18].forEach((off) => {
+                  sim.projectiles.push({
+                    id: sim.nextId++,
+                    x: en.x,
+                    y: en.y + 16,
+                    vx: Math.cos(ang + off) * (265 + sim.wave * 9) * bSpd,
+                    vy: Math.sin(ang + off) * (265 + sim.wave * 9) * bSpd,
+                    radius: 4.2,
+                    damage: 1,
+                    isPlayer: false,
+                    color: '#FB923C',
+                  });
                 });
-              });
+              } else {
+                [-72, 72].forEach((vxOff) => {
+                  sim.projectiles.push({
+                    id: sim.nextId++,
+                    x: en.x,
+                    y: en.y + 16,
+                    vx: vxOff,
+                    vy: (265 + sim.wave * 9) * bSpd,
+                    radius: 4.2,
+                    damage: 1,
+                    isPlayer: false,
+                    color: '#FB923C',
+                  });
+                });
+              }
             } else if (en.type === 'sentinel') {
-              en.shootTimer = 1.45 / dCfg.fireRateMult;
+              en.shootTimer = 1.28 / dCfg.fireRateMult;
               const ang = Math.atan2(p.y - en.y, p.x - en.x);
-              const offsets = sim.wave >= 4 ? [-0.14, 0.14] : [0];
+              const offsets = en.isElite ? [-0.22, 0, 0.22] : sim.wave >= 3 ? [-0.14, 0.14] : [0];
               offsets.forEach((off) => {
                 sim.projectiles.push({
                   id: sim.nextId++,
                   x: en.x,
                   y: en.y + 18,
-                  vx: Math.cos(ang + off) * 285 * bSpd,
-                  vy: Math.sin(ang + off) * 285 * bSpd,
+                  vx: Math.cos(ang + off) * 295 * bSpd,
+                  vy: Math.sin(ang + off) * 295 * bSpd,
                   radius: 4.8,
                   damage: 1,
                   isPlayer: false,
@@ -1293,16 +1680,16 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
                 });
               });
             } else if (en.type === 'bomber') {
-              en.shootTimer = 1.7 / dCfg.fireRateMult;
-              const spreadCount = sim.wave >= 5 ? 2 : 1;
+              en.shootTimer = 1.5 / dCfg.fireRateMult;
+              const spreadCount = en.isElite || sim.wave >= 4 ? 2 : 1;
               for (let i = -spreadCount; i <= spreadCount; i++) {
-                const ang = Math.PI / 2 + i * 0.25;
+                const ang = Math.PI / 2 + i * 0.24;
                 sim.projectiles.push({
                   id: sim.nextId++,
                   x: en.x,
                   y: en.y + 20,
-                  vx: Math.cos(ang) * 245 * bSpd,
-                  vy: Math.sin(ang) * 245 * bSpd,
+                  vx: Math.cos(ang) * 255 * bSpd,
+                  vy: Math.sin(ang) * 255 * bSpd,
                   radius: 5,
                   damage: 1,
                   isPlayer: false,
@@ -1335,21 +1722,62 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
       }
       sim.enemies = remainingEnemies;
 
-      // Check wave clear
+      // Check in-run mission completion
+      if (sim.mission.progress >= sim.mission.target) {
+        const cr = sim.mission.rewardCredits;
+        sim.creditsEarned += cr;
+        sim.score += sim.mission.rewardScore;
+        spawnShockwave(p.x, p.y, 120, '#10B981', 0.36);
+        addFloatingText(p.x, p.y - 48, `Misión +${cr} CR`, '#34D399');
+        soundEngine.playAchievement();
+        soundEngine.vibrate([20, 30, 35]);
+        sim.missionIndex += 1;
+        sim.mission = createNextMission(sim.missionIndex, sim.wave);
+      }
+
+      // Live non-blocking tactic countdown between waves
+      if (pendingPerksRef.current !== null) {
+        sim.perkDraftTimer -= dt;
+        if (sim.perkDraftTimer <= 0) {
+          sim.perkDraftTimer = 0;
+          pendingPerksRef.current = null;
+          setPendingPerks(null);
+          sim.waveClearDelay = Math.min(sim.waveClearDelay, 0.2);
+          addFloatingText(
+            p.x,
+            p.y - 34,
+            sim.activeTacticName ? `Mantiene: ${sim.activeTacticName}` : 'Sin cambio de táctica',
+            '#94A3B8'
+          );
+        }
+      }
+
+      // Check wave clear -> empty-space breather + floating non-blocking tactic selector
       let flawlessAdded = 0;
       if (
         !sim.bossActive &&
         sim.waveClearDelay <= 0 &&
         sim.waveKills >= sim.waveQuota &&
-        sim.enemies.length === 0
+        sim.enemies.length === 0 &&
+        !pendingPerksRef.current
       ) {
-        sim.waveClearDelay = 1.45;
         if (!sim.waveDamageTaken) {
           sim.flawlessWavesCompleted += 1;
           flawlessAdded = 1;
-          addFloatingText(p.x, p.y - 46, 'Oleada perfecta +50 CR', '#10B981');
-          sim.creditsEarned += 50;
+          const flawlessCr = Math.round(50 * creditUpgradeMult);
+          addFloatingText(p.x, p.y - 46, `Oleada perfecta +${flawlessCr} CR`, '#10B981');
+          sim.creditsEarned += flawlessCr;
         }
+        soundEngine.vibrate(20);
+        const choices = pickRandomPerks(
+          3,
+          sim.perks.droneCount,
+          unlockedPerksRef.current
+        );
+        pendingPerksRef.current = choices;
+        setPendingPerks(choices);
+        sim.perkDraftTimer = TACTIC_DRAFT_DURATION;
+        sim.waveClearDelay = TACTIC_DRAFT_DURATION + 0.35;
       }
 
       if (killsThisFrame > 0 || bossesThisFrame > 0 || flawlessAdded > 0 || grazesThisFrame > 0) {
@@ -1365,17 +1793,29 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
         });
       }
 
-      // Power-ups update
+      // Power-ups update (with magnetic pull when close)
+      const magnetRadius =
+        135 * (1 + (upgradesRef.current.magnet ?? 0) * 0.25) * sim.perks.magnetMult;
       const nextPowerUps: PowerUp[] = [];
       for (const pu of sim.powerUps) {
         pu.y += pu.vy * dt;
-        const dist = Math.hypot(pu.x - p.x, pu.y - p.y);
+        const dx = p.x - pu.x;
+        const dy = p.y - pu.y;
+        const dist = Math.hypot(dx, dy);
+        if (dist > 1 && dist < magnetRadius) {
+          const pull = (1 - dist / magnetRadius) * 380 + 120;
+          pu.x += (dx / dist) * pull * dt;
+          pu.y += (dy / dist) * pull * dt;
+        }
         if (dist < pu.radius + 26) {
           if (pu.type === 'transform') {
             soundEngine.playSpecial();
-            p.transformTimer = TRANSFORM_DURATION;
+            soundEngine.vibrate(25);
+            const omegaDur = TRANSFORM_DURATION * (1 + (upgradesRef.current.hull ?? 0) * 0.12);
+            p.transformTimer = omegaDur;
             sim.transformsUsed += 1;
             sim.screenShake = Math.max(sim.screenShake, 8);
+            spawnShockwave(p.x, p.y, 140, '#FACC15', 0.38);
             spawnExplosion(p.x, p.y, '#FACC15', 32, 240);
             addFloatingText(p.x, p.y - 36, '¡Valkiria Omega!', '#FDE047');
             onLiveProgress({
@@ -1386,9 +1826,17 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
             });
           } else {
             soundEngine.playPowerUp();
+            soundEngine.vibrate(15);
             if (pu.type === 'shield') {
+              const wasZero = p.shield === 0;
               p.shield = Math.min(p.maxShield, p.shield + 1);
-              addFloatingText(p.x, p.y - 26, '+1 Escudo', '#38BDF8');
+              p.shieldRegenTimer = 9.5;
+              addFloatingText(
+                p.x,
+                p.y - 26,
+                wasZero ? '¡Escudo activado!' : '+1 Escudo',
+                '#38BDF8'
+              );
             } else if (pu.type === 'weapon') {
               p.weaponLevel = Math.min(3, p.weaponLevel + 1);
               sim.score += 100;
@@ -1397,8 +1845,9 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
               p.hp = Math.min(p.maxHp, p.hp + 1);
               addFloatingText(p.x, p.y - 26, '+1 Casco', '#10B981');
             } else if (pu.type === 'credits') {
-              sim.creditsEarned += 25;
-              addFloatingText(p.x, p.y - 26, '+25 CR', '#FACC15');
+              const crAmt = Math.round(25 * creditUpgradeMult);
+              sim.creditsEarned += crAmt;
+              addFloatingText(p.x, p.y - 26, `+${crAmt} CR`, '#FACC15');
             }
           }
           continue;
@@ -1407,7 +1856,13 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
       }
       sim.powerUps = nextPowerUps;
 
-      // Particles & Floating text
+      // Shockwaves, Particles & Floating text
+      sim.shockwaves = sim.shockwaves.filter((sw) => {
+        sw.life -= dt;
+        sw.radius += (sw.maxRadius - sw.radius) * Math.min(1, dt * 10);
+        return sw.life > 0;
+      });
+
       sim.particles = sim.particles.filter((pt) => {
         pt.x += pt.vx * dt;
         pt.y += pt.vy * dt;
@@ -1481,7 +1936,7 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
         drawEnemy(ctx, en, sim.time);
       }
 
-      // Player ship (or Valkiria Omega transformation)
+      // Player ship (or Valkiria Omega transformation) & orbital drones
       if (!sim.ended) {
         if (p.transformTimer > 0) {
           drawOmegaShip(
@@ -1502,9 +1957,11 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
             overdrive: p.specialActiveTimer > 0,
           });
         }
+        drawDrones(ctx, p.x, p.y, sim.perks.droneCount, sim.time);
       }
 
-      // Particles & floating texts
+      // Shockwaves, Particles & floating texts
+      drawShockwaves(ctx, sim.shockwaves);
       drawParticles(ctx, sim.particles);
       drawFloatingTexts(ctx, sim.floatingTexts);
 
@@ -1543,7 +2000,19 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
       const dt = Math.min(0.05, Math.max(0.001, rawDt));
 
       if (gameStateRef.current === 'PLAYING') {
-        stepSimulation(dt);
+        if (showTutorialRef.current) {
+          const sim = simRef.current;
+          sim.time += dt;
+          for (const s of sim.stars) {
+            s.y += s.speed * 0.45 * dt;
+            if (s.y > sim.height + 4) {
+              s.y = -4;
+              s.x = Math.random() * sim.width;
+            }
+          }
+        } else {
+          stepSimulation(dt);
+        }
       }
       renderScene();
 
@@ -1554,6 +2023,7 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
         const p = sim.player;
         const spec = SHIP_MAP[p.shipId];
         const boss = sim.enemies.find((e) => e.type === 'boss') ?? null;
+        const omegaDur = TRANSFORM_DURATION * (1 + (upgradesRef.current.hull ?? 0) * 0.12);
 
         setHud({
           hp: p.hp,
@@ -1563,18 +2033,25 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
           score: sim.score,
           wave: sim.wave,
           combo: sim.combo,
+          comboTimerRatio: sim.combo > 1 ? Math.max(0, sim.comboTimer / COMBO_DURATION) : 0,
+          frenzyActive: sim.combo >= 8,
           creditsEarned: sim.creditsEarned,
           weaponLevel: p.weaponLevel,
           specialReadyIn: p.specialCooldownTimer,
-          specialMaxCooldown: spec.specialCooldown,
+          specialMaxCooldown: spec.specialCooldown * sim.perks.cooldownMult,
           specialActiveRemaining: p.specialActiveTimer,
           transformRemaining: p.transformTimer,
-          transformDuration: TRANSFORM_DURATION,
+          transformDuration: omegaDur,
           activeShipId: p.shipId,
           bossName: boss ? `Acorazado Sector ${sim.wave}` : null,
           bossHp: boss ? Math.max(0, boss.hp) : 0,
           bossMaxHp: boss ? boss.maxHp : 1,
           waveBanner: sim.waveBannerTimer > 0 ? sim.waveBannerText : null,
+          threatLevel: getThreatProfile(sim.time, sim.wave).threatLevel,
+          mission: { ...sim.mission },
+          perkDraftRemaining: Math.max(0, sim.perkDraftTimer),
+          perkDraftDuration: TACTIC_DRAFT_DURATION,
+          activeTacticName: sim.activeTacticName,
         });
       }
 
@@ -1583,11 +2060,13 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
 
     rafId = requestAnimationFrame(tick);
     return () => cancelAnimationFrame(rafId);
-  }, [addFloatingText, onGameOver, onLiveProgress, spawnExplosion]);
+  }, [addFloatingText, onGameOver, onLiveProgress, spawnExplosion, spawnShockwave]);
 
   // Pointer / Touch handlers on canvas
   const handlePointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
-    if (gameStateRef.current !== 'PLAYING') return;
+    if (gameStateRef.current !== 'PLAYING' || showTutorialRef.current) {
+      return;
+    }
     e.currentTarget.setPointerCapture(e.pointerId);
     const pt = simRef.current.pointer;
     pt.active = true;
@@ -1653,7 +2132,9 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
             <div className="flex items-center gap-2 text-xs font-medium text-slate-200 tabular-nums">
               <span>Casco {hud.hp}/{hud.maxHp}</span>
               <span className="text-slate-500" aria-hidden="true">·</span>
-              <span className="text-sky-300">Escudo {hud.shield}/{hud.maxShield}</span>
+              <span className={hud.shield > 0 ? 'text-sky-300' : 'text-slate-400'}>
+                Escudo {hud.shield}/{hud.maxShield}
+              </span>
             </div>
             <div className="flex items-center gap-1.5">
               <div className="h-1.5 w-20 sm:w-28 overflow-hidden rounded-full bg-slate-800">
@@ -1687,13 +2168,38 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
               {hud.wave}
             </div>
           </div>
+          <div className="hidden sm:block h-6 w-px bg-white/10" aria-hidden="true" />
+          <div className="hidden sm:block">
+            <div className="text-[11px] text-slate-400 leading-none">Amenaza</div>
+            <div className="font-mono-num text-base sm:text-xl font-bold text-slate-200 leading-tight">
+              x{hud.threatLevel.toFixed(1)}
+            </div>
+          </div>
           {hud.combo > 1 && (
             <>
-              <div className="hidden sm:block h-6 w-px bg-white/10" aria-hidden="true" />
-              <div className="hidden sm:block">
-                <div className="text-[11px] text-slate-400 leading-none">Combo</div>
-                <div className="font-mono-num text-base sm:text-xl font-bold text-sky-400 leading-tight">
+              <div className="h-6 w-px bg-white/10" aria-hidden="true" />
+              <div className="min-w-[54px]">
+                <div
+                  className={`text-[10px] leading-none font-semibold ${
+                    hud.frenzyActive ? 'text-amber-300' : 'text-sky-300'
+                  }`}
+                >
+                  {hud.frenzyActive ? 'FRENESÍ' : 'Combo'}
+                </div>
+                <div
+                  className={`font-mono-num text-sm sm:text-lg font-bold leading-tight ${
+                    hud.frenzyActive ? 'text-amber-400' : 'text-sky-400'
+                  }`}
+                >
                   x{hud.combo}
+                </div>
+                <div className="mt-0.5 h-1 w-full overflow-hidden rounded-full bg-slate-800">
+                  <div
+                    className={`h-full transition-all duration-75 ${
+                      hud.frenzyActive ? 'bg-amber-400' : 'bg-sky-400'
+                    }`}
+                    style={{ width: `${hud.comboTimerRatio * 100}%` }}
+                  />
                 </div>
               </div>
             </>
@@ -1724,6 +2230,31 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
         </div>
       </header>
 
+      {/* Compact Live In-Run Mission Progress */}
+      {gameState === 'PLAYING' && !hud.bossName && !showTutorial && !pendingPerks && (
+        <div className="pointer-events-none fixed top-14 left-3 z-10 sm:left-5 max-w-[210px] rounded-xl border border-white/10 bg-slate-950/70 px-2.5 py-1.5 backdrop-blur-sm">
+          <div className="flex items-center justify-between gap-2 text-[11px] font-medium text-slate-200">
+            <span className="truncate">{hud.mission.label}</span>
+            <span className="shrink-0 font-mono-num text-emerald-300">
+              {hud.mission.progress}/{hud.mission.target}
+            </span>
+          </div>
+          <div className="mt-1 flex items-center gap-2">
+            <div className="h-1 flex-1 overflow-hidden rounded-full bg-slate-800">
+              <div
+                className="h-full bg-emerald-400 transition-all duration-150"
+                style={{
+                  width: `${Math.min(100, (hud.mission.progress / Math.max(1, hud.mission.target)) * 100)}%`,
+                }}
+              />
+            </div>
+            <span className="font-mono-num text-[10px] text-amber-300">
+              +{hud.mission.rewardCredits} CR
+            </span>
+          </div>
+        </div>
+      )}
+
       {/* Boss HP Bar */}
       {hud.bossName && (
         <div className="pointer-events-none fixed top-16 left-1/2 z-20 w-[min(90vw,440px)] -translate-x-1/2 rounded-xl border border-rose-500/30 bg-slate-950/85 px-4 py-2 backdrop-blur-sm">
@@ -1741,12 +2272,91 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
       )}
 
       {/* Wave Announcement Banner */}
-      {hud.waveBanner && gameState === 'PLAYING' && (
+      {hud.waveBanner && gameState === 'PLAYING' && !pendingPerks && (
         <div className="pointer-events-none fixed top-24 left-1/2 z-10 -translate-x-1/2 text-center">
           <div className="rounded-xl border border-white/10 bg-slate-950/80 px-5 py-2 backdrop-blur-md">
             <p className="font-display text-lg sm:text-xl font-bold text-white tracking-tight">
               {hud.waveBanner}
             </p>
+          </div>
+        </div>
+      )}
+
+      {/* Non-Blocking Floating Wave Tactic Selector (Real-time Countdown) */}
+      {pendingPerks && gameState === 'PLAYING' && (
+        <div className="pointer-events-none fixed top-14 left-1/2 z-20 w-[min(95vw,560px)] -translate-x-1/2">
+          <div className="pointer-events-auto rounded-2xl border border-amber-400/35 bg-[#0D1322]/90 p-2.5 sm:p-3 shadow-2xl backdrop-blur-md">
+            <div className="flex items-center justify-between gap-2 px-0.5">
+              <div className="min-w-0">
+                <div className="text-xs font-bold text-white truncate">
+                  Oleada {hud.wave} despejada · Elige táctica
+                </div>
+                <div className="text-[11px] text-slate-400 truncate">
+                  {hud.activeTacticName
+                    ? `Si expira, mantienes: ${hud.activeTacticName}`
+                    : 'Elige rápido o sigue volando'}
+                </div>
+              </div>
+              <span className="shrink-0 font-mono-num text-xs font-bold text-amber-400">
+                {hud.perkDraftRemaining.toFixed(1)}s
+              </span>
+            </div>
+
+            {/* Shrinking Countdown Bar */}
+            <div className="my-2 h-1 w-full overflow-hidden rounded-full bg-slate-800">
+              <div
+                className="h-full bg-amber-400 transition-all duration-75"
+                style={{
+                  width: `${Math.min(
+                    100,
+                    (hud.perkDraftRemaining / Math.max(0.1, hud.perkDraftDuration)) * 100
+                  )}%`,
+                }}
+              />
+            </div>
+
+            <div className="grid grid-cols-3 gap-1.5 sm:gap-2">
+              {pendingPerks.map((perk, idx) => {
+                const accentBorder =
+                  perk.accent === 'amber'
+                    ? 'border-amber-400/40 hover:border-amber-400/80'
+                    : perk.accent === 'sky'
+                    ? 'border-sky-400/40 hover:border-sky-400/80'
+                    : perk.accent === 'emerald'
+                    ? 'border-emerald-400/40 hover:border-emerald-400/80'
+                    : 'border-rose-400/40 hover:border-rose-400/80';
+
+                const accentText =
+                  perk.accent === 'amber'
+                    ? 'text-amber-300'
+                    : perk.accent === 'sky'
+                    ? 'text-sky-300'
+                    : perk.accent === 'emerald'
+                    ? 'text-emerald-300'
+                    : 'text-rose-300';
+
+                return (
+                  <button
+                    key={perk.id}
+                    type="button"
+                    onClick={() => handleSelectPerk(perk)}
+                    className={`flex min-h-[58px] flex-col justify-between rounded-xl border bg-slate-900/85 p-2 text-left hover:bg-slate-800 active:scale-[0.97] transition-all ${accentBorder}`}
+                  >
+                    <div className="flex items-start justify-between gap-1">
+                      <span className="font-display text-[11px] sm:text-xs font-bold leading-tight text-white line-clamp-2">
+                        {perk.title}
+                      </span>
+                      <span className="hidden sm:inline font-mono-num text-[10px] text-slate-400 shrink-0">
+                        [{idx + 1}]
+                      </span>
+                    </div>
+                    <span className={`mt-1 text-[10px] sm:text-[11px] font-semibold truncate ${accentText}`}>
+                      {perk.shortEffect}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
           </div>
         </div>
       )}
@@ -1774,10 +2384,10 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
               </div>
             </div>
           ) : (
-            <div className="pointer-events-none rounded-xl border border-white/10 bg-slate-950/75 px-3 py-2 backdrop-blur-md">
-              <div className="text-xs font-semibold text-white">{activeSpec.name}</div>
-              <div className="text-[11px] text-slate-400 font-mono-num">
-                Arma Nv.{hud.weaponLevel} · {activeSpec.role}
+            <div className="pointer-events-none rounded-xl border border-white/10 bg-slate-950/75 px-3 py-2 backdrop-blur-md max-w-[180px] sm:max-w-none">
+              <div className="text-xs font-semibold text-white truncate">{activeSpec.name}</div>
+              <div className="text-[11px] text-slate-400 font-mono-num truncate">
+                Arma Nv.{hud.weaponLevel} · {hud.activeTacticName ?? activeSpec.role}
               </div>
             </div>
           )}
@@ -1822,19 +2432,30 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
       {/* Pause Overlay */}
       {gameState === 'PAUSED' && (
         <div className="fixed inset-0 z-30 flex items-center justify-center bg-[#060913]/80 p-4 backdrop-blur-md">
-          <div className="w-full max-w-md rounded-2xl border border-white/10 bg-[#0D1322] p-6 shadow-2xl">
-            <div className="mb-5 flex items-center justify-between">
+          <div className="w-full max-w-md max-h-[92dvh] overflow-y-auto rounded-2xl border border-white/10 bg-[#0D1322] p-5 sm:p-6 shadow-2xl">
+            <div className="mb-4 flex items-center justify-between">
               <div>
                 <h2 className="font-display text-2xl font-bold text-white">Partida en Pausa</h2>
-                <p className="text-sm text-slate-400">
-                  {activeSpec.name} · Oleada {hud.wave}
+                <p className="text-sm text-slate-400 font-mono-num">
+                  {activeSpec.name} · Oleada {hud.wave} · Amenaza x{hud.threatLevel.toFixed(2)}
                 </p>
               </div>
               <ShipPreviewCanvas shipId={hud.activeShipId} size={60} scale={0.9} />
             </div>
 
+            <div className="mb-4">
+              <SettingsSwitches
+                muted={muted}
+                musicMuted={musicMuted}
+                vibrationEnabled={vibrationEnabled}
+                onToggleMute={onToggleMute}
+                onToggleMusicMute={onToggleMusicMute}
+                onToggleVibration={onToggleVibration}
+              />
+            </div>
+
             {/* Touch Control Mode Toggle */}
-            <div className="mb-6 flex items-center justify-between rounded-xl border border-white/10 bg-slate-900/60 px-4 py-3">
+            <div className="mb-5 flex items-center justify-between rounded-xl border border-white/10 bg-slate-900/60 px-4 py-3">
               <div>
                 <div className="text-sm font-medium text-slate-200">Control táctil</div>
                 <div className="text-xs text-slate-400">
@@ -1871,6 +2492,150 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
               >
                 Volver al Hangar Principal
               </button>
+            </div>
+          </div>
+        </div>
+      )}
+      {/* First-Run Interactive Tutorial Overlay (Skippable) */}
+      {showTutorial && gameState === 'PLAYING' && (
+        <div className="fixed inset-0 z-30 flex items-center justify-center bg-[#060913]/75 p-4 backdrop-blur-sm">
+          <div className="w-full max-w-md rounded-2xl border border-white/15 bg-[#0D1322] p-5 sm:p-6 shadow-2xl">
+            {/* Header & Skip */}
+            <div className="flex items-center justify-between gap-3">
+              <div className="text-xs font-medium text-sky-400 font-mono-num">
+                Tutorial · Paso {tutorialStep + 1} de 3
+              </div>
+              <button
+                type="button"
+                onClick={onCompleteTutorial}
+                className="min-h-[40px] rounded-lg border border-white/10 bg-slate-900 px-3 py-1.5 text-xs font-medium text-slate-300 hover:bg-slate-800 hover:text-white transition-colors"
+              >
+                Omitir
+              </button>
+            </div>
+
+            {/* Segmented Step Progress */}
+            <div className="mt-3 grid grid-cols-3 gap-1.5">
+              {[0, 1, 2].map((idx) => (
+                <div
+                  key={idx}
+                  className={`h-1 rounded-sm transition-colors ${
+                    idx <= tutorialStep ? 'bg-amber-400' : 'bg-slate-800'
+                  }`}
+                />
+              ))}
+            </div>
+
+            {/* Step Content */}
+            <div className="mt-5 min-h-[178px]">
+              {tutorialStep === 0 && (
+                <div className="space-y-3">
+                  <h2 className="font-display text-xl sm:text-2xl font-bold text-white">
+                    Pilotaje y Disparo
+                  </h2>
+                  <p className="text-sm leading-relaxed text-slate-300">
+                    En móvil, desliza el dedo en cualquier parte de la pantalla para mover tu nave; el autodisparo viene activado por defecto.
+                  </p>
+                  <p className="text-xs leading-relaxed text-slate-400">
+                    En PC, usa WASD o Flechas para pilotar, Espacio para disparar y Shift para activar tu habilidad especial.
+                  </p>
+                </div>
+              )}
+
+              {tutorialStep === 1 && (
+                <div className="space-y-3">
+                  <h2 className="font-display text-xl sm:text-2xl font-bold text-white">
+                    Escudo e Ítems de Combate
+                  </h2>
+                  <p className="text-sm leading-relaxed text-slate-300">
+                    Tu nave despega <span className="font-semibold text-white">sin escudo de serie</span>. Destruye enemigos y recoge módulos para equiparlo y potenciarte:
+                  </p>
+                  <div className="grid grid-cols-2 gap-2 pt-1 text-xs">
+                    <div className="flex items-center gap-2 rounded-lg border border-sky-400/25 bg-slate-900/70 px-2.5 py-2">
+                      <span className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full border border-sky-400 font-mono-num font-bold text-sky-400">
+                        E
+                      </span>
+                      <span className="text-slate-200">Activa Escudo</span>
+                    </div>
+                    <div className="flex items-center gap-2 rounded-lg border border-amber-400/25 bg-slate-900/70 px-2.5 py-2">
+                      <span className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full border border-amber-400 font-mono-num font-bold text-amber-400">
+                        A
+                      </span>
+                      <span className="text-slate-200">Mejora Arma</span>
+                    </div>
+                    <div className="flex items-center gap-2 rounded-lg border border-emerald-400/25 bg-slate-900/70 px-2.5 py-2">
+                      <span className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full border border-emerald-400 font-mono-num font-bold text-emerald-400">
+                        +
+                      </span>
+                      <span className="text-slate-200">Repara Casco</span>
+                    </div>
+                    <div className="flex items-center gap-2 rounded-lg border border-yellow-400/25 bg-slate-900/70 px-2.5 py-2">
+                      <span className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full border border-yellow-400 font-mono-num font-bold text-yellow-400">
+                        ★
+                      </span>
+                      <span className="text-slate-200">Valkiria Omega</span>
+                    </div>
+                  </div>
+                </div>
+              )}
+
+              {tutorialStep === 2 && (
+                <div className="space-y-3">
+                  <h2 className="font-display text-xl sm:text-2xl font-bold text-white">
+                    Roce, Especial y Amenaza
+                  </h2>
+                  <div className="space-y-2.5 text-sm leading-relaxed text-slate-300">
+                    <div className="flex items-start gap-2.5">
+                      <Shield className="mt-0.5 h-4 w-4 shrink-0 text-sky-400" />
+                      <span>
+                        <strong className="text-white">Roce (+25 pts):</strong> Pasa cerca de los disparos enemigos sin tocarlos para ganar puntos extra.
+                      </span>
+                    </div>
+                    <div className="flex items-start gap-2.5">
+                      <Zap className="mt-0.5 h-4 w-4 shrink-0 text-amber-400" />
+                      <span>
+                        <strong className="text-white">Especial y Amenaza:</strong> Usa el botón Especial en apuros. La amenaza escala automáticamente con el tiempo.
+                      </span>
+                    </div>
+                  </div>
+                </div>
+              )}
+            </div>
+
+            {/* Footer Controls */}
+            <div className="mt-6 flex items-center justify-between gap-3 border-t border-white/10 pt-4">
+              {tutorialStep > 0 ? (
+                <button
+                  type="button"
+                  onClick={() => setTutorialStep((s) => Math.max(0, s - 1))}
+                  className="flex min-h-[46px] items-center justify-center gap-1 rounded-xl border border-white/15 bg-slate-900 px-4 py-2.5 text-sm font-medium text-slate-200 hover:bg-slate-800 transition-colors"
+                >
+                  <ChevronLeft className="h-4 w-4" />
+                  Anterior
+                </button>
+              ) : (
+                <div />
+              )}
+
+              {tutorialStep < 2 ? (
+                <button
+                  type="button"
+                  onClick={() => setTutorialStep((s) => Math.min(2, s + 1))}
+                  className="flex min-h-[46px] flex-1 sm:flex-initial items-center justify-center gap-1.5 rounded-xl bg-amber-500 px-6 py-2.5 text-sm font-bold text-slate-950 hover:bg-amber-400 transition-colors"
+                >
+                  Siguiente
+                  <ChevronRight className="h-4 w-4" />
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  onClick={onCompleteTutorial}
+                  className="flex min-h-[46px] flex-1 sm:flex-initial items-center justify-center gap-2 rounded-xl bg-amber-500 px-6 py-2.5 text-sm font-bold text-slate-950 hover:bg-amber-400 transition-colors"
+                >
+                  <Play className="h-4 w-4 fill-current" />
+                  ¡A volar!
+                </button>
+              )}
             </div>
           </div>
         </div>
