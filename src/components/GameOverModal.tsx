@@ -23,12 +23,7 @@ export const GameOverModal: React.FC<GameOverModalProps> = ({
       <div className="max-h-[90vh] w-full max-w-lg overflow-y-auto rounded-2xl border border-white/10 bg-[#0D1322] p-6 shadow-2xl">
         <div className="text-center">
           <div className="text-xs font-medium text-rose-400">
-            {summary.isNewHighScore ? 'Nuevo Récord Galáctico' : 'Misión Finalizada'} ·{' '}
-            {summary.difficulty === 'nightmare'
-              ? 'Pesadilla'
-              : summary.difficulty === 'hard'
-              ? 'Difícil'
-              : 'Estándar'}
+            {summary.isNewHighScore ? 'Nuevo Récord Galáctico' : 'Misión Finalizada'}
           </div>
           <h2 className="mt-1 font-display text-3xl font-extrabold text-white">
             Fin del Combate
