@@ -6,6 +6,7 @@ import {
   PowerUp,
   Projectile,
   ShipId,
+  Shockwave,
 } from '../types/game';
 
 export interface Star {
@@ -435,6 +436,18 @@ export function drawEnemy(
   ctx.save();
   ctx.translate(enemy.x, enemy.y);
 
+  if (enemy.isElite) {
+    ctx.save();
+    ctx.rotate(time * 2.5);
+    ctx.strokeStyle = 'rgba(250, 204, 21, 0.78)';
+    ctx.lineWidth = 1.8;
+    ctx.setLineDash([7, 5]);
+    ctx.beginPath();
+    ctx.arc(0, 0, Math.max(enemy.width, enemy.height) * 0.68, 0, Math.PI * 2);
+    ctx.stroke();
+    ctx.restore();
+  }
+
   const flash = enemy.hitFlash > 0;
 
   if (enemy.type === 'scout') {
@@ -564,11 +577,13 @@ export function drawEnemy(
     ctx.fill();
     ctx.restore();
   } else if (enemy.type === 'boss') {
-    const enraged = enemy.hp < enemy.maxHp * 0.5;
+    const phase = enemy.bossPhase ?? (enemy.hp < enemy.maxHp * 0.35 ? 3 : enemy.hp < enemy.maxHp * 0.65 ? 2 : 1);
+    const enraged = phase >= 3 || enemy.hp < enemy.maxHp * 0.4;
+    const armorActive = (enemy.bossArmorTimer ?? 0) > 0;
     // Dreadnought Sector Boss
-    ctx.fillStyle = flash ? '#FFFFFF' : enraged ? '#2A0A14' : '#1E293B';
-    ctx.strokeStyle = flash ? '#FFFFFF' : enraged ? '#FB7185' : '#F43F5E';
-    ctx.lineWidth = enraged ? 3 : 2.5;
+    ctx.fillStyle = flash ? '#FFFFFF' : enraged ? '#2A0A14' : phase === 2 ? '#23132B' : '#1E293B';
+    ctx.strokeStyle = flash ? '#FFFFFF' : armorActive ? '#38BDF8' : enraged ? '#FB7185' : phase === 2 ? '#F59E0B' : '#F43F5E';
+    ctx.lineWidth = armorActive ? 3.5 : enraged ? 3 : 2.5;
     ctx.beginPath();
     ctx.moveTo(-64, -22);
     ctx.lineTo(-34, -40);
@@ -584,13 +599,13 @@ export function drawEnemy(
     ctx.stroke();
 
     // Armor wings
-    ctx.fillStyle = flash ? '#FFFFFF' : enraged ? '#BE123C' : '#9F1239';
+    ctx.fillStyle = flash ? '#FFFFFF' : enraged ? '#BE123C' : phase === 2 ? '#B45309' : '#9F1239';
     ctx.fillRect(-52, -16, 16, 34);
     ctx.fillRect(36, -16, 16, 34);
 
     // Pulsing reactor core
-    const pulse = (enraged ? 15 : 13) + Math.sin(time * (enraged ? 13 : 7)) * 2.5;
-    ctx.fillStyle = flash ? '#FFFFFF' : enraged ? '#F59E0B' : '#FB7185';
+    const pulse = (enraged ? 16 : 13) + Math.sin(time * (enraged ? 15 : phase === 2 ? 10 : 7)) * 2.5;
+    ctx.fillStyle = flash ? '#FFFFFF' : armorActive ? '#7DD3FC' : enraged ? '#F59E0B' : '#FB7185';
     ctx.beginPath();
     ctx.arc(0, 0, pulse, 0, Math.PI * 2);
     ctx.fill();
@@ -599,6 +614,19 @@ export function drawEnemy(
     ctx.beginPath();
     ctx.arc(0, 0, pulse * 0.45, 0, Math.PI * 2);
     ctx.fill();
+
+    // Reactive phase-shift armor ring
+    if (armorActive) {
+      ctx.save();
+      ctx.strokeStyle = 'rgba(56, 189, 248, 0.85)';
+      ctx.fillStyle = 'rgba(56, 189, 248, 0.14)';
+      ctx.lineWidth = 2.5;
+      ctx.beginPath();
+      ctx.ellipse(0, -2, 74, 48, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+      ctx.restore();
+    }
   }
 
   // Mini HP bar for damaged armored enemies (non-boss)
@@ -695,7 +723,7 @@ export function drawProjectiles(ctx: CanvasRenderingContext2D, projectiles: Proj
     if (proj.isPlayer) {
       const angle = Math.atan2(proj.vy, proj.vx) + Math.PI / 2;
       ctx.rotate(angle);
-      ctx.fillStyle = proj.color;
+      ctx.fillStyle = proj.isCrit ? '#FDE047' : proj.color;
       if (proj.isMissile) {
         ctx.beginPath();
         ctx.moveTo(0, -7);
@@ -704,7 +732,13 @@ export function drawProjectiles(ctx: CanvasRenderingContext2D, projectiles: Proj
         ctx.closePath();
         ctx.fill();
       } else {
-        ctx.fillRect(-proj.radius * 0.65, -proj.radius * 2.4, proj.radius * 1.3, proj.radius * 4.6);
+        const wMult = proj.isCrit ? 1.35 : 1;
+        ctx.fillRect(
+          -proj.radius * 0.65 * wMult,
+          -proj.radius * 2.4,
+          proj.radius * 1.3 * wMult,
+          proj.radius * 4.6
+        );
         ctx.fillStyle = '#FFFFFF';
         ctx.fillRect(-proj.radius * 0.25, -proj.radius * 1.8, proj.radius * 0.5, proj.radius * 3.2);
       }
@@ -718,6 +752,54 @@ export function drawProjectiles(ctx: CanvasRenderingContext2D, projectiles: Proj
       ctx.arc(0, 0, proj.radius * 0.45, 0, Math.PI * 2);
       ctx.fill();
     }
+    ctx.restore();
+  }
+}
+
+export function drawDrones(
+  ctx: CanvasRenderingContext2D,
+  playerX: number,
+  playerY: number,
+  droneCount: number,
+  time: number
+) {
+  if (droneCount <= 0) return;
+  for (let i = 0; i < droneCount; i++) {
+    const ang = time * 3.4 + (i * Math.PI * 2) / droneCount;
+    const dx = playerX + Math.cos(ang) * 42;
+    const dy = playerY + Math.sin(ang) * 18 - 4;
+    ctx.save();
+    ctx.translate(dx, dy);
+    ctx.fillStyle = '#0F172A';
+    ctx.strokeStyle = '#38BDF8';
+    ctx.lineWidth = 1.6;
+    ctx.beginPath();
+    ctx.moveTo(0, -6);
+    ctx.lineTo(6, 2);
+    ctx.lineTo(0, 6);
+    ctx.lineTo(-6, 2);
+    ctx.closePath();
+    ctx.fill();
+    ctx.stroke();
+
+    ctx.fillStyle = '#E0F2FE';
+    ctx.beginPath();
+    ctx.arc(0, 0, 2.2, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+  }
+}
+
+export function drawShockwaves(ctx: CanvasRenderingContext2D, shockwaves: Shockwave[]) {
+  for (const sw of shockwaves) {
+    const alpha = Math.max(0, sw.life / sw.maxLife);
+    ctx.save();
+    ctx.globalAlpha = alpha * 0.75;
+    ctx.strokeStyle = sw.color;
+    ctx.lineWidth = 2.5 * alpha + 0.8;
+    ctx.beginPath();
+    ctx.arc(sw.x, sw.y, sw.radius, 0, Math.PI * 2);
+    ctx.stroke();
     ctx.restore();
   }
 }
