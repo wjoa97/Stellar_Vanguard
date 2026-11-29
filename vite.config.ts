@@ -27,7 +27,7 @@ export default defineConfig(() => {
             'Juego arcade de naves espaciales para PC y móvil con flota desbloqueable, transformación especial y logros.',
           theme_color: '#060913',
           background_color: '#060913',
-          display: 'standalone',
+          display: 'fullscreen',
           orientation: 'any',
           start_url: '/',
           scope: '/',

@@ -8,7 +8,8 @@ import { OfflineIndicator } from './components/PWAInstallButton';
 import { TitleMenu } from './components/TitleMenu';
 import { ACHIEVEMENTS } from './data/achievements';
 import { SHIP_MAP } from './data/ships';
-import { Difficulty, GameState, PlayerProgress, RunSummary, ShipId } from './types/game';
+import { getUpgradeCost, HANGAR_UPGRADES, RUN_PERKS } from './data/upgrades';
+import { GameState, PlayerProgress, RunPerkId, RunSummary, ShipId, UpgradeKey } from './types/game';
 import { soundEngine } from './utils/sound';
 import { evaluateUnlocks, loadProgress, saveProgress } from './utils/storage';
 
@@ -23,6 +24,9 @@ export default function App() {
   const [progress, setProgress] = useState<PlayerProgress>(() => {
     const loaded = loadProgress();
     soundEngine.setMuted(loaded.muted);
+    soundEngine.setMusicMuted(loaded.musicMuted);
+    soundEngine.setVolume(loaded.volume);
+    soundEngine.setVibrationEnabled(loaded.vibrationEnabled);
     return loaded;
   });
 
@@ -31,7 +35,8 @@ export default function App() {
   const [showHangar, setShowHangar] = useState<boolean>(false);
   const [showAchievements, setShowAchievements] = useState<boolean>(false);
   const [runSummary, setRunSummary] = useState<RunSummary | null>(null);
-  const [toasts, setToasts] = useState<UnlockToast[]>([]);
+  const [toastQueue, setToastQueue] = useState<UnlockToast[]>([]);
+  const [tutorialActive, setTutorialActive] = useState<boolean>(false);
 
   // Track unlocks earned during the active run for the Game Over breakdown
   const runUnlocksRef = useRef<{ ships: ShipId[]; achievements: string[] }>({
@@ -43,7 +48,19 @@ export default function App() {
   useEffect(() => {
     saveProgress(progress);
     soundEngine.setMuted(progress.muted);
+    soundEngine.setMusicMuted(progress.musicMuted);
+    soundEngine.setVolume(progress.volume);
+    soundEngine.setVibrationEnabled(progress.vibrationEnabled);
   }, [progress]);
+
+  // Show only one compact notification at a time so gameplay is never obscured
+  useEffect(() => {
+    if (toastQueue.length === 0) return;
+    const timer = setTimeout(() => {
+      setToastQueue((prev) => prev.slice(1));
+    }, 2200);
+    return () => clearTimeout(timer);
+  }, [toastQueue]);
 
   const pushToasts = useCallback((newShips: ShipId[], newAchievements: string[]) => {
     if (newShips.length === 0 && newAchievements.length === 0) return;
@@ -54,10 +71,10 @@ export default function App() {
     for (const shipId of newShips) {
       const ship = SHIP_MAP[shipId];
       items.push({
-        id: `ship-${shipId}-${Date.now()}`,
+        id: `ship-${shipId}-${Date.now()}-${Math.random()}`,
         kind: 'ship',
-        title: `Nave desbloqueada: ${ship.name}`,
-        subtitle: 'Disponible ahora en el Hangar',
+        title: ship.name,
+        subtitle: 'Nave desbloqueada',
       });
     }
 
@@ -65,19 +82,15 @@ export default function App() {
       const ach = ACHIEVEMENTS.find((a) => a.id === achId);
       if (ach) {
         items.push({
-          id: `ach-${achId}-${Date.now()}`,
+          id: `ach-${achId}-${Date.now()}-${Math.random()}`,
           kind: 'achievement',
-          title: `Logro: ${ach.title}`,
-          subtitle: `+${ach.rewardCredits} Créditos Estelares`,
+          title: ach.title,
+          subtitle: `+${ach.rewardCredits} CR`,
         });
       }
     }
 
-    setToasts((prev) => [...prev, ...items]);
-
-    setTimeout(() => {
-      setToasts((prev) => prev.filter((t) => !items.some((it) => it.id === t.id)));
-    }, 3800);
+    setToastQueue((prev) => [...prev, ...items]);
   }, []);
 
   const handleStartGame = useCallback(() => {
@@ -86,12 +99,48 @@ export default function App() {
     setRunSummary(null);
     setShowHangar(false);
     setShowAchievements(false);
+    setTutorialActive(!progress.tutorialCompleted);
+    setRunKey((k) => k + 1);
+    setGameState('PLAYING');
+  }, [progress.highScore, progress.tutorialCompleted]);
+
+  const handleStartTutorial = useCallback(() => {
+    runUnlocksRef.current = { ships: [], achievements: [] };
+    preRunHighScoreRef.current = progress.highScore;
+    setRunSummary(null);
+    setShowHangar(false);
+    setShowAchievements(false);
+    setTutorialActive(true);
     setRunKey((k) => k + 1);
     setGameState('PLAYING');
   }, [progress.highScore]);
 
+  const handleCompleteTutorial = useCallback(() => {
+    setTutorialActive(false);
+    setProgress((prev) => (prev.tutorialCompleted ? prev : { ...prev, tutorialCompleted: true }));
+  }, []);
+
   const handleToggleMute = useCallback(() => {
     setProgress((prev) => ({ ...prev, muted: !prev.muted }));
+  }, []);
+
+  const handleToggleMusicMute = useCallback(() => {
+    setProgress((prev) => ({ ...prev, musicMuted: !prev.musicMuted }));
+  }, []);
+
+  const handleChangeVolume = useCallback((volume: number) => {
+    const clamped = Math.min(1, Math.max(0, volume));
+    soundEngine.setVolume(clamped);
+    setProgress((prev) => ({ ...prev, volume: clamped }));
+  }, []);
+
+  const handleToggleVibration = useCallback(() => {
+    setProgress((prev) => {
+      const nextVib = !prev.vibrationEnabled;
+      soundEngine.setVibrationEnabled(nextVib);
+      if (nextVib) soundEngine.vibrate(20);
+      return { ...prev, vibrationEnabled: nextVib };
+    });
   }, []);
 
   const handleToggleAutoFire = useCallback(() => {
@@ -112,10 +161,6 @@ export default function App() {
     });
   }, []);
 
-  const handleSelectDifficulty = useCallback((difficulty: Difficulty) => {
-    setProgress((prev) => ({ ...prev, difficulty }));
-  }, []);
-
   const handleUnlockWithCredits = useCallback(
     (shipId: ShipId) => {
       const ship = SHIP_MAP[shipId];
@@ -131,6 +176,62 @@ export default function App() {
         };
         const { updated, newShips, newAchievements } = evaluateUnlocks(next);
         setTimeout(() => pushToasts(newShips, newAchievements), 0);
+        return updated;
+      });
+    },
+    [pushToasts]
+  );
+
+  const handleBuyUpgrade = useCallback(
+    (key: UpgradeKey) => {
+      const def = HANGAR_UPGRADES.find((u) => u.key === key);
+      if (!def) return;
+      setProgress((prev) => {
+        const currentLvl = prev.upgrades[key] ?? 0;
+        if (currentLvl >= def.maxLevel) return prev;
+        const cost = getUpgradeCost(def, currentLvl);
+        if (prev.credits < cost) return prev;
+
+        soundEngine.playPowerUp();
+        soundEngine.vibrate(15);
+
+        const next: PlayerProgress = {
+          ...prev,
+          credits: prev.credits - cost,
+          upgrades: {
+            ...prev.upgrades,
+            [key]: currentLvl + 1,
+          },
+        };
+        const { updated, newShips, newAchievements } = evaluateUnlocks(next);
+        if (newShips.length > 0 || newAchievements.length > 0) {
+          setTimeout(() => pushToasts(newShips, newAchievements), 0);
+        }
+        return updated;
+      });
+    },
+    [pushToasts]
+  );
+
+  const handleBuyPerk = useCallback(
+    (perkId: RunPerkId) => {
+      const def = RUN_PERKS.find((p) => p.id === perkId);
+      const cost = def?.unlockCost ?? 0;
+      if (!def || cost <= 0) return;
+
+      setProgress((prev) => {
+        if (prev.unlockedPerks.includes(perkId) || prev.credits < cost) return prev;
+        soundEngine.playPowerUp();
+        soundEngine.vibrate(15);
+        const next: PlayerProgress = {
+          ...prev,
+          credits: prev.credits - cost,
+          unlockedPerks: [...prev.unlockedPerks, perkId],
+        };
+        const { updated, newShips, newAchievements } = evaluateUnlocks(next);
+        if (newShips.length > 0 || newAchievements.length > 0) {
+          setTimeout(() => pushToasts(newShips, newAchievements), 0);
+        }
         return updated;
       });
     },
@@ -203,7 +304,6 @@ export default function App() {
           maxCombo: stats.maxCombo,
           transformsUsed: stats.transformsUsed,
           grazes: stats.grazes,
-          difficulty: prev.difficulty,
           isNewHighScore: stats.score > preRunHighScoreRef.current && stats.score > 0,
           newlyUnlockedShips: allNewShips,
           newlyUnlockedAchievements: allNewAch,
@@ -235,21 +335,33 @@ export default function App() {
         <TitleMenu
           progress={progress}
           onStartGame={handleStartGame}
+          onStartTutorial={handleStartTutorial}
           onOpenHangar={() => setShowHangar(true)}
           onOpenAchievements={() => setShowAchievements(true)}
           onToggleMute={handleToggleMute}
-          onSelectDifficulty={handleSelectDifficulty}
+          onToggleMusicMute={handleToggleMusicMute}
+          onChangeVolume={handleChangeVolume}
+          onToggleVibration={handleToggleVibration}
         />
       ) : (
         <GameCanvas
           key={runKey}
           gameState={gameState}
           initialShipId={progress.selectedShip}
-          difficulty={progress.difficulty}
+          upgrades={progress.upgrades}
+          unlockedPerks={progress.unlockedPerks}
           autoFire={progress.autoFire}
           muted={progress.muted}
+          musicMuted={progress.musicMuted}
+          volume={progress.volume}
+          vibrationEnabled={progress.vibrationEnabled}
           controlScheme={progress.controlScheme}
+          showTutorial={tutorialActive}
+          onCompleteTutorial={handleCompleteTutorial}
           onToggleMute={handleToggleMute}
+          onToggleMusicMute={handleToggleMusicMute}
+          onChangeVolume={handleChangeVolume}
+          onToggleVibration={handleToggleVibration}
           onToggleAutoFire={handleToggleAutoFire}
           onToggleControlScheme={handleToggleControlScheme}
           onPauseToggle={handlePauseToggle}
@@ -275,6 +387,8 @@ export default function App() {
           progress={progress}
           onSelectShip={handleSelectShip}
           onUnlockWithCredits={handleUnlockWithCredits}
+          onBuyUpgrade={handleBuyUpgrade}
+          onBuyPerk={handleBuyPerk}
           onClose={() => setShowHangar(false)}
         />
       )}
@@ -287,37 +401,22 @@ export default function App() {
         />
       )}
 
-      {/* Non-blocking Live Unlock Toasts */}
-      {toasts.length > 0 && (
-        <div className="pointer-events-none fixed top-16 right-3 sm:right-5 z-50 flex flex-col gap-2 max-w-xs w-full">
-          {toasts.map((toast) => (
-            <div
-              key={toast.id}
-              className="flex items-center gap-3 rounded-xl border border-amber-400/40 bg-[#0D1322]/95 px-3.5 py-2.5 shadow-xl backdrop-blur-md"
-            >
-              <div
-                className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-lg ${
-                  toast.kind === 'ship'
-                    ? 'bg-sky-500/20 text-sky-300'
-                    : 'bg-emerald-500/20 text-emerald-300'
-                }`}
-              >
-                {toast.kind === 'ship' ? (
-                  <Rocket className="h-4 w-4" />
-                ) : (
-                  <Award className="h-4 w-4" />
-                )}
-              </div>
-              <div className="min-w-0">
-                <div className="truncate text-xs font-bold text-white">
-                  {toast.title}
-                </div>
-                <div className="truncate text-[11px] text-slate-300">
-                  {toast.subtitle}
-                </div>
-              </div>
-            </div>
-          ))}
+      {/* Compact Single-Line Unlock Notification (Queued, Non-Invasive) */}
+      {toastQueue.length > 0 && (
+        <div className="pointer-events-none fixed top-14 left-1/2 z-40 -translate-x-1/2 max-w-[min(92vw,340px)]">
+          <div className="flex items-center gap-2 rounded-lg border border-amber-400/30 bg-[#060913]/80 px-3 py-1.5 shadow-lg backdrop-blur-sm">
+            {toastQueue[0].kind === 'ship' ? (
+              <Rocket className="h-3.5 w-3.5 shrink-0 text-sky-400" />
+            ) : (
+              <Award className="h-3.5 w-3.5 shrink-0 text-emerald-400" />
+            )}
+            <span className="truncate text-xs font-semibold text-white">
+              {toastQueue[0].title}
+            </span>
+            <span className="shrink-0 font-mono-num text-[11px] font-medium text-amber-300">
+              {toastQueue[0].subtitle}
+            </span>
+          </div>
         </div>
       )}
       <OfflineIndicator />
