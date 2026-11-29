@@ -10,8 +10,6 @@ export type GameState = 'TITLE_MENU' | 'PLAYING' | 'PAUSED' | 'GAME_OVER';
 
 export type ControlScheme = 'DRAG' | 'JOYSTICK';
 
-export type Difficulty = 'standard' | 'hard' | 'nightmare';
-
 export interface ShipStats {
   speed: number; // 1 - 10 visual rating & movement multiplier
   fireRate: number; // 1 - 10
@@ -52,6 +50,47 @@ export interface AchievementDef {
   getProgress: (progress: PlayerProgress) => number;
 }
 
+export interface UpgradeLevels {
+  weapon: number;
+  engine: number;
+  hull: number;
+  magnet: number;
+}
+
+export type UpgradeKey = keyof UpgradeLevels;
+
+export type RunPerkId =
+  | 'damage_up'
+  | 'firerate_up'
+  | 'orbital_drones'
+  | 'crit_matrix'
+  | 'hull_boost'
+  | 'shield_cell'
+  | 'cooldown_cut'
+  | 'magnet_boost'
+  | 'pierce_rounds'
+  | 'vampiric_hull'
+  | 'omega_charge';
+
+export interface RunPerkDef {
+  id: RunPerkId;
+  title: string;
+  shortEffect: string;
+  description: string;
+  accent: 'amber' | 'sky' | 'emerald' | 'rose';
+  unlockCost?: number;
+}
+
+export interface InRunMission {
+  id: string;
+  label: string;
+  kind: 'kills' | 'no_hit_kills' | 'grazes' | 'elites';
+  progress: number;
+  target: number;
+  rewardCredits: number;
+  rewardScore: number;
+}
+
 export interface PlayerProgress {
   credits: number;
   highScore: number;
@@ -66,10 +105,14 @@ export interface PlayerProgress {
   unlockedShips: ShipId[];
   selectedShip: ShipId;
   unlockedAchievements: string[];
+  unlockedPerks: RunPerkId[];
+  upgrades: UpgradeLevels;
   muted: boolean;
+  musicMuted: boolean;
+  vibrationEnabled: boolean;
   autoFire: boolean;
   controlScheme: ControlScheme;
-  difficulty: Difficulty;
+  tutorialCompleted: boolean;
 }
 
 export interface RunSummary {
@@ -81,7 +124,6 @@ export interface RunSummary {
   maxCombo: number;
   transformsUsed: number;
   grazes: number;
-  difficulty: Difficulty;
   isNewHighScore: boolean;
   newlyUnlockedShips: ShipId[];
   newlyUnlockedAchievements: string[];
@@ -113,10 +155,13 @@ export interface Enemy {
   scoreValue: number;
   creditValue: number;
   bossPattern?: number;
+  bossPhase?: number;
+  bossArmorTimer?: number;
   aimTimer?: number;
   aimLocked?: boolean;
   angle?: number;
   spin?: number;
+  isElite?: boolean;
 }
 
 export interface Projectile {
@@ -130,9 +175,11 @@ export interface Projectile {
   isPlayer: boolean;
   color: string;
   pierce?: number;
+  hitIds?: number[];
   homing?: boolean;
   isMissile?: boolean;
   grazed?: boolean;
+  isCrit?: boolean;
 }
 
 export type PowerUpType = 'shield' | 'weapon' | 'repair' | 'credits' | 'transform';
@@ -156,6 +203,16 @@ export interface Particle {
   maxLife: number;
   size: number;
   color: string;
+}
+
+export interface Shockwave {
+  x: number;
+  y: number;
+  radius: number;
+  maxRadius: number;
+  color: string;
+  life: number;
+  maxLife: number;
 }
 
 export interface FloatingText {
