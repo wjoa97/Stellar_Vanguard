@@ -1,6 +1,7 @@
 import { ACHIEVEMENTS } from '../data/achievements';
 import { SHIPS } from '../data/ships';
-import { PlayerProgress, ShipId } from '../types/game';
+import { DEFAULT_UNLOCKED_PERKS, RUN_PERKS } from '../data/upgrades';
+import { PlayerProgress, RunPerkId, ShipId } from '../types/game';
 
 const STORAGE_KEY = 'vanguardia_estelar_progress_v1';
 
@@ -18,10 +19,20 @@ export const DEFAULT_PROGRESS: PlayerProgress = {
   unlockedShips: ['falcon'],
   selectedShip: 'falcon',
   unlockedAchievements: [],
+  unlockedPerks: [...DEFAULT_UNLOCKED_PERKS],
+  upgrades: {
+    weapon: 0,
+    engine: 0,
+    hull: 0,
+    magnet: 0,
+  },
   muted: false,
+  musicMuted: false,
+  volume: 0.85,
+  vibrationEnabled: true,
   autoFire: true,
   controlScheme: 'DRAG',
-  difficulty: 'hard',
+  tutorialCompleted: false,
 };
 
 export function loadProgress(): PlayerProgress {
@@ -41,11 +52,36 @@ export function loadProgress(): PlayerProgress {
         ? parsed.selectedShip
         : 'falcon';
 
+    const validPerkIds = new Set(RUN_PERKS.map((p) => p.id));
+    const parsedPerks = Array.isArray(parsed.unlockedPerks)
+      ? (parsed.unlockedPerks.filter((id) => validPerkIds.has(id as RunPerkId)) as RunPerkId[])
+      : [];
+    const unlockedPerks = Array.from(
+      new Set<RunPerkId>([...DEFAULT_UNLOCKED_PERKS, ...parsedPerks])
+    );
+
+    const tutorialCompleted =
+      typeof parsed.tutorialCompleted === 'boolean'
+        ? parsed.tutorialCompleted
+        : (parsed.totalRuns ?? 0) > 0;
+
+    const volume =
+      typeof parsed.volume === 'number' && Number.isFinite(parsed.volume)
+        ? Math.min(1, Math.max(0, parsed.volume))
+        : DEFAULT_PROGRESS.volume;
+
     return {
       ...DEFAULT_PROGRESS,
       ...parsed,
+      volume,
+      upgrades: {
+        ...DEFAULT_PROGRESS.upgrades,
+        ...(parsed.upgrades ?? {}),
+      },
       unlockedShips,
       selectedShip,
+      unlockedPerks,
+      tutorialCompleted,
       unlockedAchievements: Array.isArray(parsed.unlockedAchievements)
         ? parsed.unlockedAchievements
         : [],
