@@ -90,7 +90,7 @@ export const SHIPS: ShipSpec[] = [
     name: 'Espectro Ión',
     role: 'Caza Sigiloso',
     description:
-      'Proyectiles gemelos teledirigidos que corrigen trayectoria en vuelo para no desperdiciar ningún impacto.',
+      'Cañones de iones gemelos de alta precisión. Al activar Salto Fásico sus disparos se vuelven teledirigidos.',
     primaryColor: '#818CF8',
     secondaryColor: '#4F46E5',
     glowColor: 'rgba(129, 140, 248, 0.45)',
@@ -101,7 +101,7 @@ export const SHIPS: ShipSpec[] = [
     bulletDamage: 14,
     weaponType: 'homing_twin',
     specialName: 'Salto Fásico',
-    specialDescription: 'Activa invulnerabilidad 3.5s y recarga el escudo al máximo.',
+    specialDescription: 'Invulnerabilidad 3.5s, recarga escudo y dispara balas teledirigidas.',
     specialCooldown: 15,
     stats: {
       speed: 8,
@@ -146,7 +146,7 @@ export const SHIPS: ShipSpec[] = [
     name: 'Soberana Astral',
     role: 'Nave Insignia Legendaria',
     description:
-      'Tecnología de vanguardia con salva quíntuple convergente y drones defensivos orbitales integrados.',
+      'Salva quíntuple convergente de alta potencia; su Singularidad vuelve sus disparos teledirigidos temporalmente.',
     primaryColor: '#E2E8F0',
     secondaryColor: '#38BDF8',
     glowColor: 'rgba(226, 232, 240, 0.5)',
@@ -157,7 +157,7 @@ export const SHIPS: ShipSpec[] = [
     bulletDamage: 16,
     weaponType: 'quint_astral',
     specialName: 'Singularidad Orbital',
-    specialDescription: 'Libera una onda expansiva masiva y sobrecarga armas durante 4 segundos.',
+    specialDescription: 'Onda expansiva masiva y disparos teledirigidos sobrecargados por 4s.',
     specialCooldown: 14,
     stats: {
       speed: 9,
